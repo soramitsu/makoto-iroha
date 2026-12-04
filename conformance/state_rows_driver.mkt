@@ -1,0 +1,110 @@
+fn read(name: &[u8], out: &mut [u8]) -> Option<usize>
+    uses io
+{
+    let fd = os_open(&name, name.len(), 0);
+    if fd < 0 {
+        return None;
+    }
+    let mut used: usize = 0;
+    let mut done = false;
+    let mut ok = true;
+    while used < out.len() && !done
+        decreases out.len() - used
+    {
+        let rest = out.len() - used;
+        let n = os_read(fd, &mut out, used, rest);
+        if n <= 0 {
+            done = true;
+            ok = n == 0;
+        } else {
+            used += n as usize;
+        }
+    }
+    let mut more = [0u8; 1];
+    let end = os_read(fd, &mut more, 0, 1);
+    let closed = os_close(fd);
+    if closed != 0 || end != 0 || !ok { None } else { Some(used) }
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut origin = [0u8; 64];
+    let origin_len = os_arg(1, &mut origin);
+    let mut header = [0u8; 28];
+    let mut table = [0u8; 256];
+    let mut key = [0u8; 4096];
+    let meta_file = b"input";
+    let table_file = b"table";
+    let key_file = b"key";
+    let recorded = read(&meta_file, &mut header);
+    let table_len = read(&table_file, &mut table);
+    let key_len = read(&key_file, &mut key);
+    if recorded != Some(28usize) || origin_len <= 0 {
+        return 2;
+    }
+    let n = match table_len {
+        Some(v) => v,
+        None => {
+            return 2;
+        }
+    };
+    let k = match key_len {
+        Some(v) => v,
+        None => {
+            return 2;
+        }
+    };
+    let time = match payload::read_word(&header, 0, 8, 8) {
+        Some(v) => v.value,
+        None => {
+            return 2;
+        }
+    };
+    let height = match payload::read_word(&header, 8, 16, 8) {
+        Some(v) => v.value,
+        None => {
+            return 2;
+        }
+    };
+    let mut nonce = [0u8; 12];
+    let mut i: usize = 0;
+    while i < 12
+        decreases 12 - i
+    {
+        nonce[i] = header[16 + i];
+        i += 1;
+    }
+    let network = [1u8; 32];
+    let seed = [90u8; 32];
+    let mut response = [0u8; 10000];
+    let received = state_rows_query::fetch(
+        &origin,
+        origin_len as usize,
+        &network,
+        &seed,
+        height,
+        &table,
+        n,
+        &key,
+        k,
+        time,
+        &nonce,
+        &mut response,
+    );
+    let size = match received {
+        Some(v) => v,
+        None => {
+            return 1;
+        }
+    };
+    i = 0;
+    while i < size
+        decreases size - i
+    {
+        print_uint(response[i] as u64);
+        println();
+        i += 1;
+    }
+    0
+}

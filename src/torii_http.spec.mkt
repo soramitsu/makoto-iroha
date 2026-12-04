@@ -60,3 +60,16 @@ pub fn post_response(
     out: &mut [u8],
 ) -> Option<Reply>
     uses io;
+/// Send a signed JSON POST and read a bounded HTTP 200 Norito response.
+pub fn post_json(
+    address: &[u8],
+    address_len: usize,
+    path: &[u8],
+    path_len: usize,
+    headers: &[u8],
+    headers_len: usize,
+    entity: &[u8],
+    entity_len: usize,
+    out: &mut [u8],
+) -> Option<usize>
+    uses io;

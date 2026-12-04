@@ -1,0 +1,26 @@
+/// Encode a stock single-position State lookup. An empty bare key selects a cell.
+pub fn selection(
+    table: &[u8],
+    table_len: usize,
+    key: &[u8],
+    key_len: usize,
+    out: &mut [u8],
+) -> Option<usize>;
+/// Send a signed lookup to the stock current-cut State proof endpoint. The caller supplies
+/// a fresh 12-byte nonce, wall-clock milliseconds, and a response buffer up to 32 MiB.
+/// Authenticate the returned frame against the certified Global cut and exact row selector.
+pub fn fetch(
+    address: &[u8],
+    address_len: usize,
+    network: &[u8; 32],
+    seed: &[u8; 32],
+    height: u64,
+    table: &[u8],
+    table_len: usize,
+    key: &[u8],
+    key_len: usize,
+    timestamp_ms: u64,
+    nonce: &[u8; 12],
+    out: &mut [u8],
+) -> Option<usize>
+    uses io;

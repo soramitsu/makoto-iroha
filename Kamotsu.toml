@@ -7,7 +7,7 @@ edition = "2027"
 makoto = "0.1.0"
 
 [library]
-modules = ["torii_http", "definition_query", "parameters_query", "query_envelope", "asset_query"]
+modules = ["torii_http", "definition_query", "parameters_query", "query_envelope", "asset_query", "state_rows_query"]
 
 [capabilities]
 io = true
@@ -21,3 +21,5 @@ iroha_model_base = { path = "../iroha_model_base" }
 iroha_data_model = { path = "../iroha_data_model" }
 iroha_version = { path = "../iroha_version" }
 ed25519_dalek = { path = "../ed25519_dalek" }
+iroha_torii_shared = { path = "../iroha_torii_shared" }
+sha2 = { path = "../sha2" }

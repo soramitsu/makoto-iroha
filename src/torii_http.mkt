@@ -220,6 +220,12 @@ fn valid_headers(extra: &[u8], used: usize) -> bool {
     true
 }
 
+enum RequestKind {
+    Get,
+    NoritoPost,
+    JsonPost,
+}
+
 fn request(
     fd: i64,
     address: &[u8],
@@ -230,13 +236,13 @@ fn request(
     extra_len: usize,
     post_body: &[u8],
     post_len: usize,
-    post: bool,
+    kind: RequestKind,
 ) -> bool
     uses io
 {
     let get = b"GET ";
     let submission = b"POST ";
-    let started = if post {
+    let started = if kind != RequestKind::Get {
         write_all(fd, &submission, 0, submission.len())
     } else {
         write_all(fd, &get, 0, get.len())
@@ -252,8 +258,14 @@ fn request(
         return false;
     }
     let end = b"\r\n";
-    if post {
-        let entity = b"Content-Type: application/x-norito\r\nContent-Length: ";
+    if kind != RequestKind::Get {
+        let json = b"Content-Type: application/json\r\nContent-Length: ";
+        let norito = b"Content-Type: application/x-norito\r\nContent-Length: ";
+        let header_ok = if kind == RequestKind::JsonPost {
+            write_all(fd, &json, 0, json.len())
+        } else {
+            write_all(fd, &norito, 0, norito.len())
+        };
         let mut digits = [0u8; 20];
         let encoded = itoa::format_u64(&mut digits, 0, post_len as u64);
         let n = match encoded {
@@ -262,9 +274,7 @@ fn request(
                 return false;
             }
         };
-        if !write_all(fd, &entity, 0, entity.len())
-            || !write_all(fd, &digits, 0, n)
-            || !write_all(fd, &end, 0, end.len()) {
+        if !header_ok || !write_all(fd, &digits, 0, n) || !write_all(fd, &end, 0, end.len()) {
             return false;
         }
     }
@@ -419,7 +429,7 @@ fn transfer(
     extra_len: usize,
     post_body: &[u8],
     post_len: usize,
-    post: bool,
+    kind: RequestKind,
     include_errors: bool,
     out: &mut [u8],
     rest: &mut [u8],
@@ -437,7 +447,7 @@ fn transfer(
             return None;
         }
     };
-    if (extra_len > 0 || post) && !credential_origin(&server) {
+    if (extra_len > 0 || kind != RequestKind::Get) && !credential_origin(&server) {
         return None;
     }
     let fd = os_connect(&server.host, server.length, server.port, 10000);
@@ -462,7 +472,7 @@ fn transfer(
         extra_len,
         &post_body,
         post_len,
-        post,
+        kind,
     );
     let mut received: Option<Reply> = None;
     if sent {
@@ -515,7 +525,7 @@ pub fn get_split(
         extra_len,
         &none,
         0,
-        false,
+        RequestKind::Get,
         false,
         &mut out,
         &mut rest,
@@ -546,7 +556,42 @@ pub fn post(
         0,
         &entity,
         entity_len,
-        true,
+        RequestKind::NoritoPost,
+        false,
+        &mut out,
+        &mut rest,
+    );
+    match fetched {
+        Some(reply) => Some(reply.used),
+        None => None,
+    }
+}
+
+pub fn post_json(
+    address: &[u8],
+    address_len: usize,
+    path: &[u8],
+    path_len: usize,
+    headers: &[u8],
+    headers_len: usize,
+    entity: &[u8],
+    entity_len: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    if headers_len == 0 {
+        return None;
+    }
+    let mut rest = [0u8; 0];
+    let fetched = transfer(
+        &address,
+        address_len,
+        &path,
+        path_len,
+        &headers,
+        headers_len,
+        &entity,
+        entity_len,
+        RequestKind::JsonPost,
         false,
         &mut out,
         &mut rest,
@@ -672,7 +717,7 @@ pub fn post_response(
         0,
         &entity,
         entity_len,
-        true,
+        RequestKind::NoritoPost,
         true,
         &mut out,
         &mut rest,

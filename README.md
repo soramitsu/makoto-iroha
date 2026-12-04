@@ -18,6 +18,8 @@ Use `parameters_query::encode` and `parameters_query::original` to fetch the com
 
 `asset_query::encode` signs `FindAssetById` for a global holding, using the requested account's Ed25519 public key and the asset definition UUID. Send the request with `torii_http::post_response` and pass its HTTP status and byte count to `asset_query::decode`. A 200 response must contain the requested asset and a canonical `Quantity`. A 404 must carry the native `query_asset_not_found` envelope with the same global asset ID. Different selectors, authorization errors and malformed envelopes fail the read. Confirm a returned quantity or missing holding against `world.assets` in the corresponding certified World before applying it.
 
+Use `state_rows_query::fetch` for a single exact row of the current certified Global keyed State. Supply the requested height (at least two), table name, complete bare key, genesis hash, reader seed, fresh 12-byte nonce and Unix timestamp in milliseconds. The signed JSON POST binds the selector to the network, route, body digest, timestamp and nonce. Its result is the original Norito frame, up to 32 MiB. Verify the result against the independently certified block, selected schema and exact key before interpreting presence or absence. A cell uses an empty key.
+
 ## Compare with Rust
 
 From an Iroha Rust checkout, build the Rust client and run the comparison with the digest-pinned sibling packages and the checked-native Makoto compiler. The target host must provide the native HTTP/TLS runtime required by that compiler.
@@ -27,6 +29,7 @@ cargo build --locked -p iroha --lib
 "$KAMOTSU" --package "$MAKOTO_IROHA" test --native
 python3 "$MAKOTO_IROHA/conformance/check.py" --deps target/debug/deps --kamotsu "$KAMOTSU"
 python3 "$MAKOTO_IROHA/conformance/check_query.py" --deps target/debug/deps --kamotsu "$KAMOTSU"
+python3 "$MAKOTO_IROHA/conformance/check_state_rows.py" --deps target/debug/deps --kamotsu "$KAMOTSU"
 ```
 
 The comparison sends both clients to loopback fixtures and checks the actual response bytes and status handling against Rust's `iroha::http::PublicHttpClient`. It exercises fixed and fragmented chunked responses, empty responses, exact and excessive lengths, truncation, redirect refusal and error statuses. Separate Makoto checks exercise credential origin restriction, signed header transmission, segmented bodies, signed-body POSTs and refusal of an unexpected media type. The typed query comparison independently generates Ed25519 requests in Rust and compares the complete versioned wires, the asset definition and Parameters originals, quantities and typed asset absence responses. The comparison covers mismatched account and definition IDs, HTTP status, error code, truncation and response corruption.

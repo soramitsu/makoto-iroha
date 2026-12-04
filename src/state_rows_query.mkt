@@ -1,0 +1,216 @@
+fn copy_part(out: &mut [u8], at: usize, data: &[u8], count: usize) -> usize {
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        out[at + i] = data[i];
+        i += 1;
+    }
+    at + i
+}
+
+pub fn selection(
+    table: &[u8],
+    table_len: usize,
+    key: &[u8],
+    key_len: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    let prefix = b"{\"rows\":[{\"table\":\"";
+    let middle = b"\",\"key_hex\":\"";
+    let suffix = b"\"}]}";
+    if table_len == 0
+        || table_len > 256
+        || table_len > table.len()
+        || key_len > 4096
+        || key_len > key.len() {
+        return None;
+    }
+    let needed = prefix.len() + table_len + middle.len() + 2 * key_len + suffix.len();
+    if needed > out.len() {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < table_len
+        decreases table_len - i
+    {
+        let c = table[i];
+        if !(c == 46
+            || c == 95
+            || (c >= 48 && c <= 57)
+            || (c >= 65 && c <= 90)
+            || (c >= 97 && c <= 122)) {
+            return None;
+        }
+        i += 1;
+    }
+    let start = copy_part(&mut out, 0, &prefix, prefix.len());
+    let table_end = copy_part(&mut out, start, &table, table_len);
+    let at = copy_part(&mut out, table_end, &middle, middle.len());
+    let hex = b"0123456789abcdef";
+    i = 0;
+    while i < key_len
+        decreases key_len - i
+    {
+        let byte = key[i];
+        out[at + 2 * i] = hex[(byte >> 4) as usize];
+        out[at + 2 * i + 1] = hex[(byte & 15) as usize];
+        i += 1;
+    }
+    let end = copy_part(&mut out, at + 2 * key_len, &suffix, suffix.len());
+    Some(end)
+}
+
+// The checked runtime's SHA-256 update consumes whole slices; hash complete blocks
+// followed by the exact final bytes to exclude unused request buffer capacity.
+fn body_digest(data: &[u8], used: usize) -> [u8; 32] {
+    let mut hash = sha2::new();
+    let mut block = [0u8; 64];
+    let mut at: usize = 0;
+    while used - at >= 64
+        decreases used - at
+    {
+        let mut i: usize = 0;
+        while i < 64
+            decreases 64 - i
+        {
+            block[i] = data[at + i];
+            i += 1;
+        }
+        sha2::update(&mut hash, &block);
+        at += 64;
+    }
+    let mut tail = [0u8; 1];
+    while at < used
+        decreases used - at
+    {
+        tail[0] = data[at];
+        sha2::update(&mut hash, &tail);
+        at += 1;
+    }
+    sha2::finalize(&hash)
+}
+
+pub fn fetch(
+    address: &[u8],
+    address_len: usize,
+    network: &[u8; 32],
+    seed: &[u8; 32],
+    height: u64,
+    table: &[u8],
+    table_len: usize,
+    key: &[u8],
+    key_len: usize,
+    timestamp_ms: u64,
+    nonce: &[u8; 12],
+    out: &mut [u8],
+) -> Option<usize> {
+    if height < 2 || timestamp_ms == 0 || out.len() > 33554432 {
+        return None;
+    }
+    let mut entity = [0u8; 8490];
+    let size_result = selection(&table, table_len, &key, key_len, &mut entity);
+    let size = match size_result {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let base = b"/v1/ledger/state-proof/";
+    let mut path = [0u8; 48];
+    let path_len_result = torii_http::height_path(&base, height, &mut path);
+    let path_len = match path_len_result {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let digest = body_digest(&entity, size);
+    let mut message = [0u8; 256];
+    let msg_len_result = canonical_get::post_message(
+        &network,
+        &path,
+        path_len,
+        &digest,
+        timestamp_ms,
+        &nonce,
+        &mut message,
+    );
+    let msg_len = match msg_len_result {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut signature = [0u8; 64];
+    let signed = ed25519_dalek::sign(&seed, &message, msg_len, &mut signature);
+    if !signed {
+        return None;
+    }
+    let public = ed25519_dalek::public_key(&seed);
+    let mut account = [0u8; 74];
+    let account_len_result = canonical_get::ed25519_account(&public, &mut account);
+    let account_len = match account_len_result {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut headers = [0u8; 512];
+    let header_len_result = canonical_get::post_headers(
+        &account,
+        account_len,
+        &signature,
+        timestamp_ms,
+        &nonce,
+        &mut headers,
+    );
+    let header_len = match header_len_result {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let reply = torii_http::post_json(
+        &address,
+        address_len,
+        &path,
+        path_len,
+        &headers,
+        header_len,
+        &entity,
+        size,
+        &mut out,
+    );
+    reply
+}
+
+#[test]
+fn canonical_lookup_refuses_invalid_selector_without_changes() {
+    let table = b"world.assets";
+    let key = [0u8, 127, 255];
+    let mut out = [19u8; 70];
+    let expected = b"{\"rows\":[{\"table\":\"world.assets\",\"key_hex\":\"007fff\"}]}";
+    let len = expected.len();
+    let encoded = selection(&table, table.len(), &key, key.len(), &mut out);
+    assert encoded == Some(len);
+    let mut i: usize = 0;
+    while i < len
+        decreases len - i
+    {
+        assert out[i] == expected[i];
+        i += 1;
+    }
+    let wrong = b"world/assets";
+    let large = [42u8; 4097];
+    let mut unchanged = [65u8; 70];
+    let invalid = selection(&wrong, wrong.len(), &key, key.len(), &mut unchanged);
+    let oversize = selection(&table, table.len(), &large, large.len(), &mut unchanged);
+    let unknown = selection(&table, table.len() + 1, &key, 0, &mut unchanged);
+    let empty = selection(&table, 0, &key, 0, &mut unchanged);
+    assert invalid == None
+        && oversize == None
+        && unknown == None
+        && empty == None
+        && unchanged == [65u8; 70];
+}
