@@ -1,0 +1,196 @@
+use payload::Layout;
+
+fn remaining(out: &mut [u8], at: usize, kind: u8) -> bool {
+    let item = [kind, 0, 0, 0];
+    // Canonical PASS predicate and the default full-value selector, both encoded as Vec<u8>.
+    let predicate = b"\x04\0\0\0\0\0\0\0\0\0\0\0";
+    let selector = b"\x01\0\0\0\0\0\0\0\0";
+    // QueryParams::default(): open pagination, no sort key and default fetch.
+    let params = b"\x0b\x01\0\x08\0\0\0\0\0\0\0\0\x04\x01\0\x01\0\x02\x01\0";
+    let next = payload::write_field(&mut out, at, Layout::Compact, &item);
+    let a = match next {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let next = payload::write_field(&mut out, a, Layout::Compact, &predicate);
+    let b = match next {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let next = payload::write_field(&mut out, b, Layout::Compact, &selector);
+    let c = match next {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let last = payload::write_field(&mut out, c, Layout::Compact, &params);
+    last == Some(out.len())
+}
+
+pub fn encode(
+    network: &[u8; 32],
+    seed: &[u8; 32],
+    subject: Option<[u8; 32]>,
+    now_ms: u64,
+    ttl_ms: u64,
+    nonce: &[u8; 32],
+    out: &mut [u8],
+) -> Option<usize> {
+    match subject {
+        Some(key) => {
+            let mut req = [0u8; 145];
+            // QueryRequest::Start, 139-byte QueryWithParams, unit marker, 88-byte Vec storing an 80-byte query.
+            req[0] = 1;
+            req[4] = 139;
+            req[5] = 1;
+            req[7] = 88;
+            req[8] = 80;
+            req[16] = 79;
+            let end = peer_id::write_ed25519(&mut req, 21, &key);
+            if end != Some(96usize) {
+                return None;
+            }
+            let complete = remaining(&mut req, 96, 24);
+            if !complete {
+                return None;
+            }
+            let signed = query_envelope::encode(
+                &network,
+                &seed,
+                &req,
+                now_ms,
+                ttl_ms,
+                &nonce,
+                &mut out,
+            );
+            signed
+        },
+        None => {
+            let mut req = [0u8; 64];
+            // FindRoles has a zero-length query payload.
+            req[0] = 1;
+            req[4] = 59;
+            req[6] = 8;
+            let complete = remaining(&mut req, 15, 8);
+            if !complete {
+                return None;
+            }
+            let signed = query_envelope::encode(
+                &network,
+                &seed,
+                &req,
+                now_ms,
+                ttl_ms,
+                &nonce,
+                &mut out,
+            );
+            signed
+        }
+    }
+}
+
+fn zero(data: &[u8], span: Span) -> bool {
+    span.start < span.end
+        && span.end <= data.len()
+        && span.end - span.start == 1
+        && data[span.start] == 0
+}
+fn exhausted(data: &[u8], span: Span) -> bool {
+    if zero(&data, span) {
+        return true;
+    }
+    if span.start >= span.end
+        || span.end > data.len()
+        || span.end - span.start != 10
+        || data[span.start] != 1
+        || data[span.start + 1] != 8 {
+        return false;
+    }
+    match payload::read_word(&data, span.start + 2, span.end, 8) {
+        Some(v) => v.value == 0,
+        None => false,
+    }
+}
+
+pub fn original(response: &[u8], used: usize, roles: bool) -> Option<Span> {
+    let name = b"iroha_data_model::query::model::QueryResponse";
+    let schema = sha256::schema_hash(&name);
+    let outer = match frame::open_frame(&response, used, &schema, 16) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if outer.layout != Layout::Compact {
+        return None;
+    }
+    let it = match compact_record::variant(&response, Span { start: outer.start, end: used }, 1) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut r = compact_record::reader(&response, it);
+    let batch = compact_record::field(&response, &mut r);
+    let count = compact_record::field(&response, &mut r);
+    let more = compact_record::field(&response, &mut r);
+    let cursor = compact_record::field(&response, &mut r);
+    if !compact_record::done(&r)
+        || !exhausted(&response, count)
+        || !zero(&response, more)
+        || !zero(&response, cursor) {
+        return None;
+    }
+    let mut t = compact_record::reader(&response, batch);
+    let boxed = compact_record::field(&response, &mut t);
+    if !compact_record::done(&t) {
+        return None;
+    }
+    let mut columns = compact_record::reader(&response, boxed);
+    let column_count = compact_record::count(&response, &mut columns);
+    if column_count != 1 {
+        return None;
+    }
+    let single = compact_record::field(&response, &mut columns);
+    if !compact_record::done(&columns) {
+        return None;
+    }
+    let tag = if roles { 19u32 } else { 21u32 };
+    let out = match compact_record::variant(&response, single, tag) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut rows = compact_record::reader(&response, out);
+    let n = compact_record::count(&response, &mut rows);
+    if !rows.ok || n > rows.end - rows.at {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let row = compact_record::field(&response, &mut rows);
+        if !rows.ok || row.end == row.start {
+            return None;
+        }
+        i += 1;
+    }
+    if compact_record::done(&rows) { Some(out) } else { None }
+}
+
+#[test]
+fn partial_pages_and_nonzero_counts_are_rejected() {
+    let mut count = [1u8, 8, 0, 0, 0, 0, 0, 0, 0, 0];
+    let span = Span { start: 0, end: 10 };
+    let good = exhausted(&count, span);
+    count[9] = 1;
+    let bad = exhausted(&count, span);
+    assert good && !bad;
+}

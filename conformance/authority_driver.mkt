@@ -1,0 +1,74 @@
+fn read(name: &[u8], out: &mut [u8]) -> Option<usize>
+    uses io
+{
+    let fd = os_open(&name, name.len(), 0);
+    if fd < 0 {
+        return None;
+    }
+    let mut at: usize = 0;
+    let mut ok = true;
+    let mut done = false;
+    while at < out.len() && ok && !done
+        decreases out.len() - at
+    {
+        let remaining = out.len() - at;
+        let r = os_read(fd, &mut out, at, remaining);
+        if r < 0 {
+            ok = false;
+        } else if r == 0 {
+            done = true;
+        } else {
+            at += r as usize;
+        }
+    }
+    let mut extra = [0u8; 1];
+    let eof = os_read(fd, &mut extra, 0, 1);
+    let closed = os_close(fd);
+    if closed != 0 || eof != 0 || !ok { None } else { Some(at) }
+}
+
+fn run(roles:bool,idx:u8,key:[u8;32],signed:&[u8],response:&[u8],expected:&[u8],known:bool,complete:bool)->bool uses io {
+ let mut target=[0u8;452]; let mut actual=[0u8;452];
+ let mut reply=[0u8;4096]; let mut bare=[0u8;4096];
+ let s=read(&signed,&mut target); let r=read(&response,&mut reply); let n=read(&expected,&mut bare);
+ let size=match r{Some(v)=>v,None=>{return false;}};
+ let count=match n{Some(v)=>v,None=>{return false;}};
+ let network=[idx|1;32];let seed=[idx+1;32];let q=if roles{None}else{Some(key)};
+ let raw=authority_query::encode(&network,&seed,q,u64::MAX-(idx as u64),(idx as u64)+1,&seed,&mut actual);
+ if s==None || s!=raw || actual!=target{return false;}
+ let other=authority_query::original(&reply,size,!roles);
+ if other!=None{return false;}
+ let got=authority_query::original(&reply,size,roles);
+ if !complete{return got==None;}
+ let span=match got{Some(v)=>v,None=>{return false;}};
+ if span.end-span.start!=count{return false;}
+ let mut i:usize=0;
+ while i<count decreases count-i {if reply[span.start+i]!=bare[i]{return false;} i+=1;}
+ let corrupt=if known{size-1}else{size-2};
+ reply[corrupt]^=1;
+ authority_query::original(&reply,size,roles)==None
+}
+fn main()->u8 uses io {
+ let file_index=b"index";
+ let file_key=b"key";
+ let file_direct_signed=b"direct.signed";
+ let file_direct_response=b"direct.response";
+ let file_direct_original=b"direct.original";
+ let file_direct_unknown=b"direct.unknown";
+ let file_direct_more=b"direct.more";
+ let file_roles_signed=b"roles.signed";
+ let file_roles_response=b"roles.response";
+ let file_roles_original=b"roles.original";
+ let file_roles_unknown=b"roles.unknown";
+ let file_roles_more=b"roles.more";
+ let mut ib=[0u8;1];let mut key=[0u8;32];
+ let i=read(&file_index,&mut ib);let k=read(&file_key,&mut key);
+ if i!=Some(1usize)||k!=Some(32usize){return 1;}
+ let ranged=run(false,ib[0],key,&file_direct_signed,&file_direct_response,&file_direct_original,true,true);
+ let absent=run(false,ib[0],key,&file_direct_signed,&file_direct_unknown,&file_direct_original,false,true);
+ let more=run(false,ib[0],key,&file_direct_signed,&file_direct_more,&file_direct_original,true,false);
+ let role=run(true,ib[0],key,&file_roles_signed,&file_roles_response,&file_roles_original,true,true);
+ let nor=run(true,ib[0],key,&file_roles_signed,&file_roles_unknown,&file_roles_original,false,true);
+ let next=run(true,ib[0],key,&file_roles_signed,&file_roles_more,&file_roles_original,true,false);
+ if ranged && absent && more && role && nor && next{0}else{2}
+}

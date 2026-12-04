@@ -10,7 +10,7 @@ pub fn payload_bytes(
     nonce: &[u8; 32],
     out: &mut [u8],
 ) -> Option<usize>;
-/// Sign one compact typed read of up to 129 bytes with the original registered Ed25519 authority.
+/// Sign one compact typed read of up to 145 bytes with the original registered Ed25519 authority.
 pub fn encode(
     network: &[u8; 32],
     seed: &[u8; 32],

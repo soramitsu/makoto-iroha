@@ -7,7 +7,7 @@ edition = "2027"
 makoto = "0.1.0"
 
 [library]
-modules = ["torii_http", "definition_query", "parameters_query", "query_envelope", "asset_query", "state_rows_query"]
+modules = ["torii_http", "definition_query", "parameters_query", "query_envelope", "asset_query", "state_rows_query", "authority_query"]
 
 [capabilities]
 io = true
