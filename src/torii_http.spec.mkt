@@ -1,0 +1,17 @@
+/// Parse an HTTP or HTTPS Torii origin with an optional port.
+pub fn valid_origin(address: &[u8], used: usize) -> bool;
+/// Append a nonzero decimal height to a route prefix.
+pub fn height_path(base: &[u8], height: u64, out: &mut [u8]) -> Option<usize>;
+/// Read a bounded, length-delimited or chunked Norito response. Each optional
+/// account request header must end with CRLF. Authenticated requests require a
+/// verified TLS connection or a literal loopback address.
+pub fn get(
+    address: &[u8],
+    address_len: usize,
+    path: &[u8],
+    path_len: usize,
+    extra: &[u8],
+    extra_len: usize,
+    out: &mut [u8],
+) -> Option<usize>
+    uses io;

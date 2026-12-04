@@ -1,0 +1,110 @@
+"""Compare bounded native Torii GETs with the Iroha Rust SDK on loopback."""
+
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from threading import Thread
+
+HERE = Path(__file__).resolve().parent
+BODY = bytes(range(256)) * 4
+
+
+class Fixture(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        mode = self.path.removeprefix("/v1/fixture/")
+        self.server.requests.append((mode, self.headers.get("X-Iroha-Nonce")))
+        self.close_connection = True
+        status = int(mode) if mode.isdecimal() else 200
+        self.send_response(status)
+        self.send_header("Connection", "close")
+        self.send_header("Content-Type", "text/html" if mode == "mime" else "application/x-norito")
+        if status == 307:
+            self.send_header("Location", "/v1/fixture/fixed")
+        body = {"empty": b"", "oversize": BODY + b"x", "chunk-oversize": BODY + b"x"}.get(mode, BODY)
+        if mode in {"chunked", "chunk-oversize", "chunk-truncated"}:
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for offset in range(0, len(body), 37):
+                chunk = body[offset:offset + 37]
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+            if mode != "chunk-truncated":
+                self.wfile.write(b"0\r\n\r\n")
+        else:
+            self.send_header("Content-Length", str(len(body) + int(mode == "truncated")))
+            self.end_headers()
+            self.wfile.write(body)
+
+
+def rust_sdk(deps):
+    for lib in sorted(deps.glob("libiroha-*.rlib"), key=lambda p: p.stat().st_mtime, reverse=True):
+        info = deps / (lib.stem.removeprefix("lib") + ".d")
+        if info.is_file() and "crates/iroha/src/lib.rs" in info.read_text():
+            return lib
+    raise ValueError("build iroha --lib in the Iroha Rust workspace first")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--deps", type=Path, required=True, help="Rust workspace target/debug/deps")
+    parser.add_argument("--kamotsu", type=Path, required=True)
+    args = parser.parse_args()
+    deps = args.deps.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="makoto-iroha-http-") as temp:
+        root = Path(temp).resolve()
+        subprocess.run(["rustc", "--edition=2024", HERE / "reference.rs", "--extern",
+                        f"iroha={rust_sdk(deps)}", "-L", f"dependency={deps}",
+                        "-o", root / "reference"], check=True)
+        (root / "src").mkdir()
+        shutil.copyfile(HERE / "driver.mkt", root / "src/main.mkt")
+        package = json.dumps(os.path.relpath(HERE.parent, root))
+        (root / "Kamotsu.toml").write_text(
+            '[package]\nname = "transport_probe"\nversion = "0.1.0"\nedition = "2027"\n'
+            '[toolchain]\nmakoto = "0.1.0"\n[capabilities]\nio = true\n'
+            f'[dependencies]\niroha = {{ path = {package} }}\n'
+        )
+        subprocess.run([args.kamotsu.resolve(strict=True), "--package", root, "build"], check=True)
+        peer = root / "target/debug/transport_probe"
+        with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+            server.requests = []
+            server_thread = Thread(target=server.serve_forever)
+            server_thread.start()
+            try:
+                origin = f"http://127.0.0.1:{server.server_port}"
+                accepted = {"empty": b"", "fixed": BODY, "chunked": BODY}
+                modes = [*accepted, "oversize", "chunk-oversize", "truncated",
+                         "chunk-truncated", "307", "404", "429", "503"]
+                for mode in modes:
+                    path = "/v1/fixture/" + mode
+                    rust = subprocess.run([root / "reference", origin + path], capture_output=True, timeout=20)
+                    native = subprocess.run([peer, origin, path], capture_output=True, timeout=20)
+                    expected = 0 if mode in accepted else 1
+                    if (rust.returncode, native.returncode) != (expected, expected):
+                        raise AssertionError(f"{mode}: Rust {rust.returncode}, Makoto {native.returncode}, expected {expected}")
+                    if bytes(map(int, native.stdout.splitlines())) != rust.stdout or rust.stdout != accepted.get(mode, b""):
+                        raise AssertionError(f"{mode}: response body mismatch")
+                if server.requests != [(mode, None) for mode in modes for _ in range(2)]:
+                    raise AssertionError("different target, extra dispatch, or unexpected credential")
+                signed = subprocess.run([peer, origin, "/v1/fixture/fixed", "1"], capture_output=True, timeout=20)
+                if signed.returncode or bytes(map(int, signed.stdout.splitlines())) != BODY or server.requests[-1] != ("fixed", "fixture"):
+                    raise AssertionError("Makoto lost the signed request header or response")
+                wrong_type = subprocess.run([peer, origin, "/v1/fixture/mime"], capture_output=True, timeout=20)
+                if wrong_type.returncode != 1 or wrong_type.stdout:
+                    raise AssertionError("Makoto accepted an unexpected media type")
+                print(f"{len(modes)} body and status cases matched Rust. Makoto also checked the request header and media type.")
+            finally:
+                server.shutdown()
+                server_thread.join()
+
+
+if __name__ == "__main__":
+    main()

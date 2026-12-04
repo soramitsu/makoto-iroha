@@ -1,0 +1,17 @@
+[package]
+name = "iroha"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[library]
+modules = ["torii_http"]
+
+[capabilities]
+io = true
+
+[dependencies]
+httparse = { path = "../httparse" }
+itoa = { path = "../itoa" }
