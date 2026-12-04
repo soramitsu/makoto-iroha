@@ -15,3 +15,29 @@ pub fn get(
     out: &mut [u8],
 ) -> Option<usize>
     uses io;
+
+/// Receive the exact HTTP body in the first buffer and then its continuation.
+/// Both Content-Length bodies and individual chunks may straddle the join.
+pub fn get_split(
+    address: &[u8],
+    address_len: usize,
+    path: &[u8],
+    path_len: usize,
+    extra: &[u8],
+    extra_len: usize,
+    out: &mut [u8],
+    rest: &mut [u8],
+) -> Option<usize>
+    uses io;
+/// Submit a signed Norito body and receive a bounded Norito response over
+/// verified HTTPS or direct loopback, without retry or redirect.
+pub fn post(
+    address: &[u8],
+    address_len: usize,
+    path: &[u8],
+    path_len: usize,
+    entity: &[u8],
+    entity_len: usize,
+    out: &mut [u8],
+) -> Option<usize>
+    uses io;

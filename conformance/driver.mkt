@@ -12,17 +12,61 @@ fn main() -> u8
     let extra = b"X-Iroha-Nonce: fixture\r\n";
     let mut arg = [0u8; 1];
     let include = os_arg(3, &mut arg);
-    let extra_len = if include == -2 { 0usize } else { extra.len() };
-    let received = torii_http::get(&address, a as usize, &path, p as usize, &extra, extra_len, &mut out);
+    let extra_len = if include == 1 && arg[0] == 49 { extra.len() } else { 0usize };
+    let split = include == 1 && arg[0] == 115;
+    let post = include == 1 && arg[0] == 112;
+    let mut head = [0u8; 501];
+    let mut tail = [0u8; 523];
+    let mut received: Option<usize> = None;
+    if split {
+        received = torii_http::get_split(
+            &address,
+            a as usize,
+            &path,
+            p as usize,
+            &extra,
+            extra_len,
+            &mut head,
+            &mut tail,
+        );
+    } else if post {
+        let payload = b"query";
+        received = torii_http::post(
+            &address,
+            a as usize,
+            &path,
+            p as usize,
+            &payload,
+            payload.len(),
+            &mut out,
+        );
+    } else {
+        received = torii_http::get(
+            &address,
+            a as usize,
+            &path,
+            p as usize,
+            &extra,
+            extra_len,
+            &mut out,
+        );
+    }
     let end = match received {
         Some(n) => n,
-        None => { return 1; }
+        None => {
+            return 1;
+        }
     };
     let mut at: usize = 0;
     while at < end
         decreases end - at
     {
-        print_uint(out[at] as u64);
+        let value = if split {
+            if at < head.len() { head[at] } else { tail[at - head.len()] }
+        } else {
+            out[at]
+        };
+        print_uint(value as u64);
         println();
         at += 1;
     }

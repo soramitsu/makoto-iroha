@@ -1,0 +1,24 @@
+use payload::Span;
+
+/// Canonical QueryRequestWithAuthority compact signing preimage.
+pub fn payload_bytes(
+    network: &[u8; 32],
+    key: &[u8; 32],
+    query: &[u8],
+    now_ms: u64,
+    ttl_ms: u64,
+    nonce: &[u8; 32],
+    out: &mut [u8],
+) -> Option<usize>;
+/// Sign one compact typed read of up to 43 bytes with the original registered Ed25519 authority.
+pub fn encode(
+    network: &[u8; 32],
+    seed: &[u8; 32],
+    query: &[u8],
+    now_ms: u64,
+    ttl_ms: u64,
+    nonce: &[u8; 32],
+    out: &mut [u8],
+) -> Option<usize>;
+/// Open a complete framed QueryResponse::Singular and match its output variant.
+pub fn original(response: &[u8], used: usize, tag: u32) -> Option<Span>;

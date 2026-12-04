@@ -1,0 +1,13 @@
+use payload::Span;
+
+/// Sign the native FindParameters query with one registered Ed25519 authority.
+pub fn encode(
+    network: &[u8; 32],
+    seed: &[u8; 32],
+    now_ms: u64,
+    ttl_ms: u64,
+    nonce: &[u8; 32],
+    out: &mut [u8],
+) -> Option<usize>;
+/// Return the complete bare Parameters cell from a matching singular result.
+pub fn original(response: &[u8], used: usize) -> Option<Span>;

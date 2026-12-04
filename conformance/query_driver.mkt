@@ -1,0 +1,168 @@
+fn read(name: &[u8], out: &mut [u8]) -> Option<usize>
+    uses io
+{
+    let fd = os_open(&name, name.len(), 0);
+    if fd < 0 {
+        return None;
+    }
+    let mut at: usize = 0;
+    let mut ok = true;
+    let mut done = false;
+    while at < out.len() && ok && !done
+        decreases out.len() - at
+    {
+        let remaining = out.len() - at;
+        let r = os_read(fd, &mut out, at, remaining);
+        if r < 0 {
+            ok = false;
+        } else if r == 0 {
+            done = true;
+        } else {
+            at += r as usize;
+        }
+    }
+    let mut extra = [0u8; 1];
+    let eof = os_read(fd, &mut extra, 0, 1);
+    let closed = os_close(fd);
+    if closed != 0 || eof != 0 || !ok { None } else { Some(at) }
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut input = [0u8; 128];
+    let mut expected = [0u8; 349];
+    let mut wire = [0u8; 4096];
+    let mut bare = [0u8; 4096];
+    let input_file = b"input";
+    let signed_file = b"signed";
+    let response_file = b"response";
+    let bare_file = b"bare";
+    let i = read(&input_file, &mut input);
+    let s = read(&signed_file, &mut expected);
+    let w = read(&response_file, &mut wire);
+    let b = read(&bare_file, &mut bare);
+    let used = match w {
+        Some(n) => n,
+        None => {
+            return 1;
+        }
+    };
+    let count = match b {
+        Some(n) => n,
+        None => {
+            return 1;
+        }
+    };
+    if i != Some(128usize) || s != Some(349usize) {
+        return 1;
+    }
+    let mut seed = [0u8; 32];
+    let mut network = [0u8; 32];
+    let mut id = [0u8; 16];
+    let mut nonce = [0u8; 32];
+    let mut at: usize = 0;
+    while at < 32
+        decreases 32 - at
+    {
+        seed[at] = input[at];
+        network[at] = input[32 + at];
+        if at < 16 {
+            id[at] = input[64 + at];
+        }
+        nonce[at] = input[96 + at];
+        at += 1;
+    }
+    let now = match payload::read_word(&input, 80, 88, 8) {
+        Some(v) => v.value,
+        None => {
+            return 1;
+        }
+    };
+    let ttl = match payload::read_word(&input, 88, 96, 8) {
+        Some(v) => v.value,
+        None => {
+            return 1;
+        }
+    };
+    let mut out = [0u8; 349];
+    let end = definition_query::encode(&network, &seed, &id, now, ttl, &nonce, &mut out);
+    if end != Some(349usize) || out != expected {
+        return 2;
+    }
+    let original = match definition_query::original(&wire, used, &id) {
+        Some(v) => v,
+        None => {
+            return 3;
+        }
+    };
+    if original.end - original.start != count {
+        return 4;
+    }
+    at = 0;
+    while at < count
+        decreases count - at
+    {
+        if wire[original.start + at] != bare[at] {
+            return 4;
+        }
+        at += 1;
+    }
+    id[0] ^= 1;
+    let other = definition_query::original(&wire, used, &id);
+    if other != None {
+        return 5;
+    }
+    id[0] ^= 1;
+    let truncated = definition_query::original(&wire, used - 1, &id);
+    wire[used - 1] ^= 1;
+    let damaged = definition_query::original(&wire, used, &id);
+    if truncated != None || damaged != None {
+        return 6;
+    }
+    let ps = b"parameters.signed";
+    let pr = b"parameters.response";
+    let pb = b"parameters.bare";
+    let expected_size = read(&ps, &mut expected);
+    let params_wire = read(&pr, &mut wire);
+    let bare_size = read(&pb, &mut bare);
+    let got = parameters_query::encode(&network, &seed, now, ttl, &nonce, &mut out);
+    if got != Some(316usize) || got != expected_size {
+        return 7;
+    }
+    at = 0;
+    while at < 316
+        decreases 316 - at
+    {
+        if expected[at] != out[at] {
+            return 8;
+        }
+        at += 1;
+    }
+    let n = match params_wire {
+        Some(v) => v,
+        None => {
+            return 9;
+        }
+    };
+    let original_params = match parameters_query::original(&wire, n) {
+        Some(s) => s,
+        None => {
+            return 9;
+        }
+    };
+    if definition_query::original(&wire, n, &id) != None
+        || bare_size != Some(original_params.end - original_params.start) {
+        return 10;
+    }
+    at = 0;
+    while at < original_params.end - original_params.start
+        decreases original_params.end - original_params.start - at
+    {
+        if wire[original_params.start + at] != bare[at] {
+            return 10;
+        }
+        at += 1;
+    }
+    0
+}

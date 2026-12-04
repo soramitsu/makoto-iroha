@@ -1,0 +1,136 @@
+use payload::Layout;
+
+// Once a compact field exceeds its destination the sentinel keeps later
+// appends out of bounds. Only a fully written record is returned.
+fn append(out: &mut [u8], at: usize, bytes: &[u8]) -> usize {
+    let field = payload::write_field(&mut out, at, Layout::Compact, &bytes);
+    match field {
+        Some(v) => v,
+        None => usize::MAX,
+    }
+}
+
+pub fn payload_bytes(
+    network: &[u8; 32],
+    key: &[u8; 32],
+    query: &[u8],
+    now_ms: u64,
+    ttl_ms: u64,
+    nonce: &[u8; 32],
+    out: &mut [u8],
+) -> Option<usize> {
+    let layout = Layout::Compact;
+    let mut authority = [0u8; 79];
+    let single = payload::write_tag(&mut authority, 0, layout, 0);
+    let account = peer_id::write_ed25519(&mut authority, 4, &key);
+    let mut creation = [0u8; 8];
+    let mut lifetime = [0u8; 8];
+    let t = payload::write_word(&mut creation, 0, 8, now_ms);
+    let l = payload::write_word(&mut lifetime, 0, 8, ttl_ms);
+    if single != Some(4usize)
+        || account != Some(authority.len())
+        || t != Some(8usize)
+        || l != Some(8usize) {
+        return None;
+    }
+    let mut at = append(&mut out, 0, &network);
+    at = append(&mut out, at, &authority);
+    at = append(&mut out, at, &creation);
+    at = append(&mut out, at, &lifetime);
+    at = append(&mut out, at, &nonce);
+    at = append(&mut out, at, &query);
+    if at > out.len() { None } else { Some(at) }
+}
+
+pub fn encode(
+    network: &[u8; 32],
+    seed: &[u8; 32],
+    query: &[u8],
+    now_ms: u64,
+    ttl_ms: u64,
+    nonce: &[u8; 32],
+    out: &mut [u8],
+) -> Option<usize> {
+    let zero = [0u8; 32];
+    if seed == zero
+        || (nonce == zero)
+        || ttl_ms == 0
+        || query.len() > 43
+        || out.len() < 306 + query.len() {
+        return None;
+    }
+    let key = ed25519_dalek::public_key(&seed);
+    let mut payload = [0u8; 208];
+    let encoded = payload_bytes(&network, &key, &query, now_ms, ttl_ms, &nonce, &mut payload);
+    let used = match encoded {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let digest = iroha_hash::hash_prefix(&payload, used);
+    let mut signature = [0u8; 64];
+    let ok = ed25519_dalek::sign(&seed, &digest, digest.len(), &mut signature);
+    if !ok {
+        return None;
+    }
+    let layout = Layout::Compact;
+    // SignatureOf<QueryRequestWithAuthority> uses the codec's length-prefixed
+    // byte sequence (u64 count, then individually delimited bytes).
+    let mut bytes = [0u8; 136];
+    let count = payload::write_count(&mut bytes, 0, layout, 64);
+    let sig = payload::write_array(&mut bytes, 8, layout, &signature);
+    let mut signed = [0u8; 348];
+    let first = append(&mut signed, 0, &bytes);
+    let pos = payload::write_length(&mut signed, first, layout, used as u64);
+    let mut at = match pos {
+        Some(n) => n,
+        None => {
+            return None;
+        }
+    };
+    if count != Some(8usize) || sig != Some(bytes.len()) || used > signed.len() - at {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < used
+        decreases used - i
+    {
+        signed[at] = payload[i];
+        at += 1;
+        i += 1;
+    }
+    let encoded = version_wire::encode(&mut out, 0, &signed, Span { start: 0, end: at });
+    encoded
+}
+
+pub fn original(response: &[u8], used: usize, tag: u32) -> Option<Span> {
+    let name = b"iroha_data_model::query::model::QueryResponse";
+    let schema = sha256::schema_hash(&name);
+    let outer = match frame::open_frame(&response, used, &schema, 16) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if outer.layout != Layout::Compact {
+        return None;
+    }
+    let singular = match compact_record::variant(
+        &response,
+        Span { start: outer.start, end: used },
+        0,
+    ) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let original = match compact_record::variant(&response, singular, tag) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    Some(original)
+}

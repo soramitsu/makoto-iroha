@@ -1,0 +1,221 @@
+use payload::Layout;
+
+// Once a compact field exceeds its destination the sentinel keeps later
+// appends out of bounds. Only a fully written record is returned.
+fn append(out: &mut [u8], at: usize, bytes: &[u8]) -> usize {
+    let field = payload::write_field(&mut out, at, Layout::Compact, &bytes);
+    match field {
+        Some(v) => v,
+        None => usize::MAX,
+    }
+}
+
+fn argument(out: &mut [u8], tag: u32, contents: &[u8]) -> bool {
+    let written = payload::write_tag(&mut out, 0, Layout::Compact, tag);
+    let start = match written {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let end = append(&mut out, start, &contents);
+    end == out.len()
+}
+
+// QueryRequest::Singular(FindAssetDefinitionById { id: AssetDefinitionId }).
+fn request(asset: &[u8; 16]) -> Option<[u8; 43]> {
+    let mut uuid = [0u8; 32];
+    let written = payload::write_array(&mut uuid, 0, Layout::Compact, &asset);
+    let mut id = [0u8; 33];
+    let key = append(&mut id, 0, &uuid);
+    let mut find = [0u8; 38];
+    let query = argument(&mut find, 10, &id);
+    let mut out = [0u8; 43];
+    let singular = argument(&mut out, 0, &find);
+    if written != Some(uuid.len()) || key != id.len() || !query || !singular {
+        return None;
+    }
+    Some(out)
+}
+
+pub fn encode(
+    network: &[u8; 32],
+    seed: &[u8; 32],
+    asset: &[u8; 16],
+    now_ms: u64,
+    ttl_ms: u64,
+    nonce: &[u8; 32],
+    out: &mut [u8],
+) -> Option<usize> {
+    if !transfer_input::valid_definition(asset) {
+        return None;
+    }
+    let query = match request(&asset) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let encoded = query_envelope::encode(&network, &seed, &query, now_ms, ttl_ms, &nonce, &mut out);
+    encoded
+}
+
+pub fn original(response: &[u8], used: usize, asset: &[u8; 16]) -> Option<Span> {
+    if !transfer_input::valid_definition(asset) {
+        return None;
+    }
+    let original = match query_envelope::original(&response, used, 12) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut record = compact_record::reader(&response, original);
+    let id = compact_record::field(&response, &mut record);
+    let mut i: usize = 1;
+    while i < 13 && record.ok
+        decreases 13 - i
+    {
+        let next = compact_record::field(&response, &mut record);
+        i += 1;
+    }
+    if !compact_record::done(&record) {
+        return None;
+    }
+    let mut uuid = [0u8; 16];
+    let parsed = payload::read_array(&response, id.start, id.end, Layout::Compact, &mut uuid);
+    if parsed != Some(id.end) || uuid != asset {
+        return None;
+    }
+    Some(original)
+}
+
+#[test]
+fn signing_rejects_zero_nonce_lifetime_and_invalid_asset() {
+    let mut id = [27u8; 16];
+    id[6] = 0x41;
+    id[8] = 0x80;
+    let network = [5u8; 32];
+    let seed = [9u8; 32];
+    let nonce = [99u8; 32];
+    let zero = [0u8; 32];
+    let mut out = [77u8; 349];
+    let a = encode(&network, &seed, &id, 1, 100000, &zero, &mut out);
+    let b = encode(&network, &seed, &id, 1, 0, &nonce, &mut out);
+    let d = encode(&network, &zero, &id, 1, 100000, &nonce, &mut out);
+    id[6] = 0;
+    let c = encode(&network, &seed, &id, 1, 100000, &nonce, &mut out);
+    assert a == None && b == None && c == None && d == None && out[0] == 77;
+}
+
+#[test]
+fn signed_payload_matches_the_rust_typed_hash() {
+    let network = [5u8; 32];
+    let key = [
+        0x8au8,
+        0x88,
+        0xe3,
+        0xdd,
+        0x74,
+        0x09,
+        0xf1,
+        0x95,
+        0xfd,
+        0x52,
+        0xdb,
+        0x2d,
+        0x3c,
+        0xba,
+        0x5d,
+        0x72,
+        0xca,
+        0x67,
+        0x09,
+        0xbf,
+        0x1d,
+        0x94,
+        0x12,
+        0x1b,
+        0xf3,
+        0x74,
+        0x88,
+        0x01,
+        0xb4,
+        0x0f,
+        0x6f,
+        0x5c,
+    ];
+    let id = [
+        0xe3u8,
+        0x5d,
+        0x83,
+        0x9e,
+        0xfe,
+        0xa4,
+        0x48,
+        0x9d,
+        0xa5,
+        0x5f,
+        0xe3,
+        0x77,
+        0x48,
+        0xa4,
+        0x9e,
+        0x0e,
+    ];
+    let nonce = [0x2fu8; 32];
+    let query = match request(&id) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let mut bytes = [0u8; 208];
+    let len = query_envelope::payload_bytes(
+        &network,
+        &key,
+        &query,
+        0x123456789,
+        60000,
+        &nonce,
+        &mut bytes,
+    );
+    assert len == Some(208usize);
+    let hash = iroha_hash::hash_bytes(&bytes);
+    let expected = [
+        0x22u8,
+        0xa3,
+        0x80,
+        0xba,
+        0x2a,
+        0x0f,
+        0xbc,
+        0x5d,
+        0xb0,
+        0x7a,
+        0xb9,
+        0x1a,
+        0x5a,
+        0xb1,
+        0xb6,
+        0xed,
+        0x91,
+        0x32,
+        0xf9,
+        0x9c,
+        0x4f,
+        0x7c,
+        0xd7,
+        0xc5,
+        0x19,
+        0xab,
+        0xda,
+        0xd1,
+        0xfb,
+        0x2f,
+        0x5b,
+        0x81,
+    ];
+    assert hash == expected;
+}

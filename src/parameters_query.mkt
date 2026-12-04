@@ -1,0 +1,16 @@
+pub fn encode(
+    network: &[u8; 32],
+    seed: &[u8; 32],
+    now_ms: u64,
+    ttl_ms: u64,
+    nonce: &[u8; 32],
+    out: &mut [u8],
+) -> Option<usize> {
+    // Singular(FindParameters(unit)) has an empty inner record.
+    let query = b"\x00\x00\x00\x00\x05\x01\x00\x00\x00\x00";
+    let encoded = query_envelope::encode(&network, &seed, &query, now_ms, ttl_ms, &nonce, &mut out);
+    encoded
+}
+pub fn original(response: &[u8], used: usize) -> Option<Span> {
+    query_envelope::original(&response, used, 1)
+}

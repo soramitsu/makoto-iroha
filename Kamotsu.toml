@@ -7,7 +7,7 @@ edition = "2027"
 makoto = "0.1.0"
 
 [library]
-modules = ["torii_http"]
+modules = ["torii_http", "definition_query", "parameters_query", "query_envelope"]
 
 [capabilities]
 io = true
@@ -15,3 +15,9 @@ io = true
 [dependencies]
 httparse = { path = "../httparse" }
 itoa = { path = "../itoa" }
+norito = { path = "../norito" }
+iroha_crypto = { path = "../iroha_crypto" }
+iroha_model_base = { path = "../iroha_model_base" }
+iroha_data_model = { path = "../iroha_data_model" }
+iroha_version = { path = "../iroha_version" }
+ed25519_dalek = { path = "../ed25519_dalek" }

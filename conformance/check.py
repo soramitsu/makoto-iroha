@@ -20,6 +20,18 @@ class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_POST(self):
+        length = self.headers.get("Content-Length")
+        if self.path != "/v1/query" or length != "5" or self.rfile.read(5) != b"query" or self.headers.get("Content-Type") != "application/x-norito":
+            self.send_error(400)
+            return
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(BODY)))
+        self.send_header("Content-Type", "application/x-norito")
+        self.end_headers()
+        self.wfile.write(BODY)
+
     def do_GET(self):
         mode = self.path.removeprefix("/v1/fixture/")
         self.server.requests.append((mode, self.headers.get("X-Iroha-Nonce")))
@@ -94,13 +106,20 @@ def main():
                         raise AssertionError(f"{mode}: response body mismatch")
                 if server.requests != [(mode, None) for mode in modes for _ in range(2)]:
                     raise AssertionError("different target, extra dispatch, or unexpected credential")
+                for mode in modes:
+                    split = subprocess.run([peer, origin, "/v1/fixture/" + mode, "s"], capture_output=True, timeout=20)
+                    if split.returncode != (0 if mode in accepted else 1) or bytes(map(int, split.stdout.splitlines())) != accepted.get(mode, b""):
+                        raise AssertionError(f"{mode}: two-buffer transfer differed")
+                post = subprocess.run([peer, origin, "/v1/query", "p"], capture_output=True, timeout=20)
+                if post.returncode or bytes(map(int, post.stdout.splitlines())) != BODY:
+                    raise AssertionError("signed-body POST transport lost the request or response")
                 signed = subprocess.run([peer, origin, "/v1/fixture/fixed", "1"], capture_output=True, timeout=20)
                 if signed.returncode or bytes(map(int, signed.stdout.splitlines())) != BODY or server.requests[-1] != ("fixed", "fixture"):
                     raise AssertionError("Makoto lost the signed request header or response")
                 wrong_type = subprocess.run([peer, origin, "/v1/fixture/mime"], capture_output=True, timeout=20)
                 if wrong_type.returncode != 1 or wrong_type.stdout:
                     raise AssertionError("Makoto accepted an unexpected media type")
-                print(f"{len(modes)} body and status cases matched Rust. Makoto also checked the request header and media type.")
+                print(f"{len(modes)} body and status cases matched Rust. Both buffer layouts matched. Signed header, POST and media-type checks passed.")
             finally:
                 server.shutdown()
                 server_thread.join()

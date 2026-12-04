@@ -228,20 +228,47 @@ fn request(
     path_len: usize,
     extra: &[u8],
     extra_len: usize,
+    post_body: &[u8],
+    post_len: usize,
+    post: bool,
 ) -> bool
     uses io
 {
     let get = b"GET ";
+    let submission = b"POST ";
+    let started = if post {
+        write_all(fd, &submission, 0, submission.len())
+    } else {
+        write_all(fd, &get, 0, get.len())
+    };
     let host = b" HTTP/1.1\r\nHost: ";
     let accept = b"\r\nAccept: application/x-norito\r\nConnection: close\r\n";
+    if !started
+        || !write_all(fd, &path, 0, path_len)
+        || !write_all(fd, &host, 0, host.len())
+        || !write_all(fd, &address, server.authority_start, server.authority_end)
+        || !write_all(fd, &accept, 0, accept.len())
+        || !write_all(fd, &extra, 0, extra_len) {
+        return false;
+    }
     let end = b"\r\n";
-    write_all(fd, &get, 0, get.len())
-        && write_all(fd, &path, 0, path_len)
-        && write_all(fd, &host, 0, host.len())
-        && write_all(fd, &address, server.authority_start, server.authority_end)
-        && write_all(fd, &accept, 0, accept.len())
-        && write_all(fd, &extra, 0, extra_len)
-        && write_all(fd, &end, 0, end.len())
+    if post {
+        let entity = b"Content-Type: application/x-norito\r\nContent-Length: ";
+        let mut digits = [0u8; 20];
+        let encoded = itoa::format_u64(&mut digits, 0, post_len as u64);
+        let n = match encoded {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        if !write_all(fd, &entity, 0, entity.len())
+            || !write_all(fd, &digits, 0, n)
+            || !write_all(fd, &end, 0, end.len()) {
+            return false;
+        }
+    }
+    write_all(fd, &end, 0, end.len()) && write_all(fd, &post_body, 0, post_len)
 }
 
 fn read_exact(fd: i64, out: &mut [u8], start: usize, end: usize, since: i64) -> bool
@@ -284,7 +311,32 @@ fn chunk_length(fd: i64, since: i64) -> Option<u64>
     None
 }
 
-fn body(fd: i64, out: &mut [u8], since: i64) -> Option<usize>
+fn read_range(
+    fd: i64,
+    out: &mut [u8],
+    rest: &mut [u8],
+    start: usize,
+    end: usize,
+    since: i64,
+) -> bool
+    uses io
+{
+    if start < out.len() {
+        let first_end = if end < out.len() { end } else { out.len() };
+        let ok = read_exact(fd, &mut out, start, first_end, since);
+        if !ok {
+            return false;
+        }
+    }
+    if end <= out.len() {
+        return true;
+    }
+    let next = if start > out.len() { start - out.len() } else { 0usize };
+    let ok = read_exact(fd, &mut rest, next, end - out.len(), since);
+    ok
+}
+
+fn body(fd: i64, out: &mut [u8], rest: &mut [u8], since: i64) -> Option<usize>
     uses io
 {
     let mut header = [0u8; 16384];
@@ -314,12 +366,16 @@ fn body(fd: i64, out: &mut [u8], since: i64) -> Option<usize>
         || !prefix(&header, response.content_type_start, response.content_type_end, &mime) {
         return None;
     }
+    if rest.len() >= usize::MAX - out.len() {
+        return None;
+    }
+    let capacity = out.len() + rest.len();
     if !response.chunked {
-        if response.content_length > out.len() as u64 {
+        if response.content_length > capacity as u64 {
             return None;
         }
         let len = response.content_length as usize;
-        let ok = read_exact(fd, &mut out, 0, len, since);
+        let ok = read_range(fd, &mut out, &mut rest, 0, len, since);
         if ok {
             return Some(len);
         }
@@ -327,8 +383,8 @@ fn body(fd: i64, out: &mut [u8], since: i64) -> Option<usize>
     }
     let mut total: usize = 0;
     let mut crlf = [0u8; 2];
-    while total <= out.len()
-        decreases out.len() + 1 - total
+    while total <= capacity
+        decreases capacity + 1 - total
     {
         let next = chunk_length(fd, since);
         let len = match next {
@@ -337,11 +393,11 @@ fn body(fd: i64, out: &mut [u8], since: i64) -> Option<usize>
                 return None;
             }
         };
-        if len > (out.len() - total) as u64 {
+        if len > (capacity - total) as u64 {
             return None;
         }
         let end = total + len as usize;
-        let ok = read_exact(fd, &mut out, total, end, since);
+        let ok = read_range(fd, &mut out, &mut rest, total, end, since);
         let term = read_exact(fd, &mut crlf, 0, 2, since);
         if !ok || !term || crlf[0] != 13 || crlf[1] != 10 {
             return None;
@@ -354,16 +410,24 @@ fn body(fd: i64, out: &mut [u8], since: i64) -> Option<usize>
     None
 }
 
-pub fn get(
+fn transfer(
     address: &[u8],
     address_len: usize,
     path: &[u8],
     path_len: usize,
     extra: &[u8],
     extra_len: usize,
+    post_body: &[u8],
+    post_len: usize,
+    post: bool,
     out: &mut [u8],
-) -> Option<usize> {
-    if !valid_path(&path, path_len) || !valid_headers(&extra, extra_len) {
+    rest: &mut [u8],
+) -> Option<usize>
+    uses io
+{
+    if post_len > post_body.len()
+        || !valid_path(&path, path_len)
+        || !valid_headers(&extra, extra_len) {
         return None;
     }
     let server = match origin(&address, address_len) {
@@ -372,7 +436,7 @@ pub fn get(
             return None;
         }
     };
-    if extra_len > 0 && !credential_origin(&server) {
+    if (extra_len > 0 || post) && !credential_origin(&server) {
         return None;
     }
     let fd = os_connect(&server.host, server.length, server.port, 10000);
@@ -387,13 +451,101 @@ pub fn get(
         }
     }
     let since = os_steady_ms();
-    let sent = request(fd, &address, &server, &path, path_len, &extra, extra_len);
+    let sent = request(
+        fd,
+        &address,
+        &server,
+        &path,
+        path_len,
+        &extra,
+        extra_len,
+        &post_body,
+        post_len,
+        post,
+    );
     let mut received: Option<usize> = None;
     if sent {
-        received = body(fd, &mut out, since);
+        received = body(fd, &mut out, &mut rest, since);
     }
     let closed = os_close(fd);
     if closed == 0 { received } else { None }
+}
+
+pub fn get(
+    address: &[u8],
+    address_len: usize,
+    path: &[u8],
+    path_len: usize,
+    extra: &[u8],
+    extra_len: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut rest = [0u8; 0];
+    let fetched = get_split(
+        &address,
+        address_len,
+        &path,
+        path_len,
+        &extra,
+        extra_len,
+        &mut out,
+        &mut rest,
+    );
+    fetched
+}
+
+pub fn get_split(
+    address: &[u8],
+    address_len: usize,
+    path: &[u8],
+    path_len: usize,
+    extra: &[u8],
+    extra_len: usize,
+    out: &mut [u8],
+    rest: &mut [u8],
+) -> Option<usize> {
+    let none = b"";
+    let fetched = transfer(
+        &address,
+        address_len,
+        &path,
+        path_len,
+        &extra,
+        extra_len,
+        &none,
+        0,
+        false,
+        &mut out,
+        &mut rest,
+    );
+    fetched
+}
+
+pub fn post(
+    address: &[u8],
+    address_len: usize,
+    path: &[u8],
+    path_len: usize,
+    entity: &[u8],
+    entity_len: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    let none = b"";
+    let mut rest = [0u8; 0];
+    let fetched = transfer(
+        &address,
+        address_len,
+        &path,
+        path_len,
+        &none,
+        0,
+        &entity,
+        entity_len,
+        true,
+        &mut out,
+        &mut rest,
+    );
+    fetched
 }
 
 #[test]
