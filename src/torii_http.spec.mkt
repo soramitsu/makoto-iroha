@@ -42,12 +42,28 @@ pub fn post(
 ) -> Option<usize>
     uses io;
 
-/// HTTP status and complete byte count after strict Norito response framing.
+/// HTTP status and count of response bytes returned to the caller.
 #[derive(Copy)]
 pub struct Reply {
     pub status: u16,
     pub used: usize,
 }
+
+/// Issue one GET with nonempty account request headers over verified TLS or literal loopback.
+/// A 200 response returns the complete Norito entity across out and rest. For
+/// 400 through 599, return the parsed status and zero bytes without reading the
+/// entity. Other statuses, invalid headers and incomplete 200 bodies fail.
+pub fn get_response(
+    address: &[u8],
+    address_len: usize,
+    path: &[u8],
+    path_len: usize,
+    extra: &[u8],
+    extra_len: usize,
+    out: &mut [u8],
+    rest: &mut [u8],
+) -> Option<Reply>
+    uses io;
 
 /// Preserve the HTTP status for signed queries with typed Norito failure responses.
 pub fn post_response(

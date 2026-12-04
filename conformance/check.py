@@ -36,10 +36,23 @@ class Fixture(BaseHTTPRequestHandler):
         mode = self.path.removeprefix("/v1/fixture/")
         self.server.requests.append((mode, self.headers.get("X-Iroha-Nonce")))
         self.close_connection = True
-        status = int(mode) if mode.isdecimal() else 200
+        status = int(mode) if mode.isdecimal() else {
+            "plain-403": 403, "plain-404": 404, "oversize-503": 503,
+            "ambiguous-404": 404, "status-304": 304,
+        }.get(mode, 200)
         self.send_response(status)
         self.send_header("Connection", "close")
-        self.send_header("Content-Type", "text/html" if mode == "mime" else "application/x-norito")
+        mime = "text/plain" if mode.startswith("plain-") or mode == "mime" else "application/x-norito"
+        self.send_header("Content-Type", mime)
+        if mode == "oversize-503":
+            self.send_header("Content-Length", str(len(BODY) + 1))
+            self.end_headers()
+            return
+        if mode == "ambiguous-404":
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if status == 307:
             self.send_header("Location", "/v1/fixture/fixed")
         body = {"empty": b"", "oversize": BODY + b"x", "chunk-oversize": BODY + b"x"}.get(mode, BODY)
@@ -119,6 +132,30 @@ def main():
                 wrong_type = subprocess.run([peer, origin, "/v1/fixture/mime"], capture_output=True, timeout=20)
                 if wrong_type.returncode != 1 or wrong_type.stdout:
                     raise AssertionError("Makoto accepted an unexpected media type")
+                before = len(server.requests)
+                typed = {**{m: (200, v) for m, v in accepted.items()},
+                         "plain-403": (403, b""), "plain-404": (404, b""),
+                         "oversize-503": (503, b""), "429": (429, b"")}
+                failures = ["mime", "307", "status-304", "ambiguous-404", "oversize",
+                            "chunk-oversize", "truncated", "chunk-truncated"]
+                for mode in [*typed, *failures]:
+                    probe = subprocess.run([peer, origin, "/v1/fixture/" + mode, "r"],
+                                           capture_output=True, timeout=20)
+                    if mode in typed:
+                        status, body = typed[mode]
+                        if probe.returncode or list(map(int, probe.stdout.splitlines())) != [status, *body]:
+                            raise AssertionError(f"{mode}: signed status/body mismatch")
+                    elif probe.returncode != 1 or probe.stdout:
+                        raise AssertionError(f"{mode}: rejected response exposed to reader")
+                blocked = [(origin, "u"), (f"http://localhost:{server.server_port}", "r")]
+                for target, option in blocked:
+                    probe = subprocess.run([peer, target, "/v1/fixture/fixed", option],
+                                           capture_output=True, timeout=20)
+                    if probe.returncode != 1 or probe.stdout:
+                        raise AssertionError("unsigned or remote plaintext signed GET accepted")
+                if server.requests[before:] != [(mode, "fixture") for mode in [*typed, *failures]]:
+                    raise AssertionError("wrong signed request count, target or account headers")
+                print(f"{len(typed) + len(failures) + len(blocked)} signed status, body and origin cases passed.")
                 print(f"{len(modes)} body and status cases matched Rust. Both buffer layouts matched. Signed header, POST and media-type checks passed.")
             finally:
                 server.shutdown()

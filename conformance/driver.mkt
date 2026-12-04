@@ -12,13 +12,38 @@ fn main() -> u8
     let extra = b"X-Iroha-Nonce: fixture\r\n";
     let mut arg = [0u8; 1];
     let include = os_arg(3, &mut arg);
-    let extra_len = if include == 1 && arg[0] == 49 { extra.len() } else { 0usize };
-    let split = include == 1 && arg[0] == 115;
+    let typed = include == 1 && (arg[0] == 114 || arg[0] == 117);
+    let signed = include == 1 && (arg[0] == 49 || arg[0] == 114);
+    let extra_len = if signed { extra.len() } else { 0usize };
+    let split = typed || (include == 1 && arg[0] == 115);
     let post = include == 1 && arg[0] == 112;
-    let mut head = [0u8; 501];
-    let mut tail = [0u8; 523];
+    let mut head = [90u8; 501];
+    let mut tail = [165u8; 523];
     let mut received: Option<usize> = None;
-    if split {
+    if typed {
+        let fetched = torii_http::get_response(
+            &address,
+            a as usize,
+            &path,
+            p as usize,
+            &extra,
+            extra_len,
+            &mut head,
+            &mut tail,
+        );
+        let reply = match fetched {
+            Some(v) => v,
+            None => {
+                return 1;
+            }
+        };
+        if reply.status != 200 && (reply.used != 0 || head != [90u8; 501] || tail != [165u8; 523]) {
+            return 3;
+        }
+        print_uint(reply.status as u64);
+        println();
+        received = Some(reply.used);
+    } else if split {
         received = torii_http::get_split(
             &address,
             a as usize,

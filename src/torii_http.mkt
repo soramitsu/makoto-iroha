@@ -346,7 +346,13 @@ fn read_range(
     ok
 }
 
-fn body(fd: i64, out: &mut [u8], rest: &mut [u8], since: i64, include_errors: bool) -> Option<Reply>
+enum ReplyKind {
+    NoritoSuccess,
+    NoritoAll,
+    SignedGet,
+}
+
+fn body(fd: i64, out: &mut [u8], rest: &mut [u8], since: i64, kind: ReplyKind) -> Option<Reply>
     uses io
 {
     let mut header = [0u8; 16384];
@@ -370,8 +376,11 @@ fn body(fd: i64, out: &mut [u8], rest: &mut [u8], since: i64, include_errors: bo
             return None;
         }
     };
+    if kind == ReplyKind::SignedGet && response.status >= 400 && response.status <= 599 {
+        return Some(Reply { status: response.status, used: 0 });
+    }
     let mime = b"application/x-norito";
-    if (response.status != 200 && !include_errors)
+    if (response.status != 200 && kind != ReplyKind::NoritoAll)
         || response.content_type_end - response.content_type_start != mime.len()
         || !prefix(&header, response.content_type_start, response.content_type_end, &mime) {
         return None;
@@ -430,7 +439,7 @@ fn transfer(
     post_body: &[u8],
     post_len: usize,
     kind: RequestKind,
-    include_errors: bool,
+    reply_kind: ReplyKind,
     out: &mut [u8],
     rest: &mut [u8],
 ) -> Option<Reply>
@@ -476,7 +485,7 @@ fn transfer(
     );
     let mut received: Option<Reply> = None;
     if sent {
-        received = body(fd, &mut out, &mut rest, since, include_errors);
+        received = body(fd, &mut out, &mut rest, since, reply_kind);
     }
     let closed = os_close(fd);
     if closed == 0 { received } else { None }
@@ -526,7 +535,7 @@ pub fn get_split(
         &none,
         0,
         RequestKind::Get,
-        false,
+        ReplyKind::NoritoSuccess,
         &mut out,
         &mut rest,
     );
@@ -534,6 +543,37 @@ pub fn get_split(
         Some(reply) => Some(reply.used),
         None => None,
     }
+}
+
+pub fn get_response(
+    address: &[u8],
+    address_len: usize,
+    path: &[u8],
+    path_len: usize,
+    extra: &[u8],
+    extra_len: usize,
+    out: &mut [u8],
+    rest: &mut [u8],
+) -> Option<Reply> {
+    if extra_len == 0 {
+        return None;
+    }
+    let none = b"";
+    let fetched = transfer(
+        &address,
+        address_len,
+        &path,
+        path_len,
+        &extra,
+        extra_len,
+        &none,
+        0,
+        RequestKind::Get,
+        ReplyKind::SignedGet,
+        &mut out,
+        &mut rest,
+    );
+    fetched
 }
 
 pub fn post(
@@ -557,7 +597,7 @@ pub fn post(
         &entity,
         entity_len,
         RequestKind::NoritoPost,
-        false,
+        ReplyKind::NoritoSuccess,
         &mut out,
         &mut rest,
     );
@@ -592,7 +632,7 @@ pub fn post_json(
         &entity,
         entity_len,
         RequestKind::JsonPost,
-        false,
+        ReplyKind::NoritoSuccess,
         &mut out,
         &mut rest,
     );
@@ -718,7 +758,7 @@ pub fn post_response(
         &entity,
         entity_len,
         RequestKind::NoritoPost,
-        true,
+        ReplyKind::NoritoAll,
         &mut out,
         &mut rest,
     );
