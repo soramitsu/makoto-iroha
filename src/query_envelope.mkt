@@ -52,15 +52,16 @@ pub fn encode(
     out: &mut [u8],
 ) -> Option<usize> {
     let zero = [0u8; 32];
+    let extra = if query.len() >= 128 { 1usize } else { 0usize };
     if seed == zero
         || (nonce == zero)
         || ttl_ms == 0
-        || query.len() > 43
-        || out.len() < 306 + query.len() {
+        || query.len() > 129
+        || out.len() < 306 + query.len() + extra {
         return None;
     }
     let key = ed25519_dalek::public_key(&seed);
-    let mut payload = [0u8; 208];
+    let mut payload = [0u8; 295];
     let encoded = payload_bytes(&network, &key, &query, now_ms, ttl_ms, &nonce, &mut payload);
     let used = match encoded {
         Some(v) => v,
@@ -80,7 +81,7 @@ pub fn encode(
     let mut bytes = [0u8; 136];
     let count = payload::write_count(&mut bytes, 0, layout, 64);
     let sig = payload::write_array(&mut bytes, 8, layout, &signature);
-    let mut signed = [0u8; 348];
+    let mut signed = [0u8; 435];
     let first = append(&mut signed, 0, &bytes);
     let pos = payload::write_length(&mut signed, first, layout, used as u64);
     let mut at = match pos {

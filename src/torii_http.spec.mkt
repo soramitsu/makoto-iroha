@@ -41,3 +41,22 @@ pub fn post(
     out: &mut [u8],
 ) -> Option<usize>
     uses io;
+
+/// HTTP status and complete byte count after strict Norito response framing.
+#[derive(Copy)]
+pub struct Reply {
+    pub status: u16,
+    pub used: usize,
+}
+
+/// Preserve the HTTP status for signed queries with typed Norito failure responses.
+pub fn post_response(
+    address: &[u8],
+    address_len: usize,
+    path: &[u8],
+    path_len: usize,
+    entity: &[u8],
+    entity_len: usize,
+    out: &mut [u8],
+) -> Option<Reply>
+    uses io;

@@ -336,7 +336,7 @@ fn read_range(
     ok
 }
 
-fn body(fd: i64, out: &mut [u8], rest: &mut [u8], since: i64) -> Option<usize>
+fn body(fd: i64, out: &mut [u8], rest: &mut [u8], since: i64, include_errors: bool) -> Option<Reply>
     uses io
 {
     let mut header = [0u8; 16384];
@@ -361,7 +361,7 @@ fn body(fd: i64, out: &mut [u8], rest: &mut [u8], since: i64) -> Option<usize>
         }
     };
     let mime = b"application/x-norito";
-    if response.status != 200
+    if (response.status != 200 && !include_errors)
         || response.content_type_end - response.content_type_start != mime.len()
         || !prefix(&header, response.content_type_start, response.content_type_end, &mime) {
         return None;
@@ -377,7 +377,7 @@ fn body(fd: i64, out: &mut [u8], rest: &mut [u8], since: i64) -> Option<usize>
         let len = response.content_length as usize;
         let ok = read_range(fd, &mut out, &mut rest, 0, len, since);
         if ok {
-            return Some(len);
+            return Some(Reply { status: response.status, used: len });
         }
         return None;
     }
@@ -403,7 +403,7 @@ fn body(fd: i64, out: &mut [u8], rest: &mut [u8], since: i64) -> Option<usize>
             return None;
         }
         if len == 0 {
-            return Some(total);
+            return Some(Reply { status: response.status, used: total });
         }
         total = end;
     }
@@ -420,9 +420,10 @@ fn transfer(
     post_body: &[u8],
     post_len: usize,
     post: bool,
+    include_errors: bool,
     out: &mut [u8],
     rest: &mut [u8],
-) -> Option<usize>
+) -> Option<Reply>
     uses io
 {
     if post_len > post_body.len()
@@ -463,9 +464,9 @@ fn transfer(
         post_len,
         post,
     );
-    let mut received: Option<usize> = None;
+    let mut received: Option<Reply> = None;
     if sent {
-        received = body(fd, &mut out, &mut rest, since);
+        received = body(fd, &mut out, &mut rest, since, include_errors);
     }
     let closed = os_close(fd);
     if closed == 0 { received } else { None }
@@ -515,10 +516,14 @@ pub fn get_split(
         &none,
         0,
         false,
+        false,
         &mut out,
         &mut rest,
     );
-    fetched
+    match fetched {
+        Some(reply) => Some(reply.used),
+        None => None,
+    }
 }
 
 pub fn post(
@@ -542,10 +547,14 @@ pub fn post(
         &entity,
         entity_len,
         true,
+        false,
         &mut out,
         &mut rest,
     );
-    fetched
+    match fetched {
+        Some(reply) => Some(reply.used),
+        None => None,
+    }
 }
 
 #[test]
@@ -641,4 +650,32 @@ fn height_path_handles_maximum_and_capacity() {
     let zero = height_path(&base, 0, &mut short);
     let full = height_path(&base, 1, &mut short);
     assert zero == None && full == None && short[0] == 99;
+}
+
+pub fn post_response(
+    address: &[u8],
+    address_len: usize,
+    path: &[u8],
+    path_len: usize,
+    entity: &[u8],
+    entity_len: usize,
+    out: &mut [u8],
+) -> Option<Reply> {
+    let none = b"";
+    let mut rest = [0u8; 0];
+    let fetched = transfer(
+        &address,
+        address_len,
+        &path,
+        path_len,
+        &none,
+        0,
+        &entity,
+        entity_len,
+        true,
+        true,
+        &mut out,
+        &mut rest,
+    );
+    fetched
 }

@@ -27,6 +27,8 @@ fn read(name: &[u8], out: &mut [u8]) -> Option<usize>
     if closed != 0 || eof != 0 || !ok { None } else { Some(at) }
 }
 
+use asset_query::Holding;
+
 fn main() -> u8
     uses io
 {
@@ -164,5 +166,41 @@ fn main() -> u8
         }
         at += 1;
     }
+    let hk = b"holding.key";
+    let hs = b"holding.signed";
+    let hr = b"holding.response";
+    let hm = b"holding.absent";
+    let hx = b"holding.unrelated";
+    let mut target = [0u8; 32];
+    let mut request = [0u8; 436];
+    let mut signed = [0u8; 436];
+    let has_key = read(&hk, &mut target);
+    let exact = read(&hs, &mut signed);
+    let encoded = asset_query::encode(&network, &seed, &target, &id, now, ttl, &nonce, &mut request);
+    if has_key != Some(32usize) || exact != Some(436usize) || encoded != exact || signed != request { return 11; }
+    let got_present_size = read(&hr, &mut wire);
+    let present_size = match got_present_size { Some(v) => v, None => { return 12; } };
+    let expected_q = quantity::from_u64(ttl - 1);
+    let present = asset_query::decode(200, &wire, present_size, &target, &id);
+    let wrong_status = asset_query::decode(404, &wire, present_size, &target, &id);
+    if present != Some(Holding { present: true, amount: expected_q }) || wrong_status != None { return 12; }
+    target[0] ^= 1;
+    let other = asset_query::decode(200, &wire, present_size, &target, &id);
+    if other != None { return 13; }
+    target[0] ^= 1;
+    let got_err = read(&hm, &mut wire);
+    let err = match got_err { Some(v) => v, None => { return 14; } };
+    let missing = asset_query::decode(404, &wire, err, &target, &id);
+    let forbidden = asset_query::decode(403, &wire, err, &target, &id);
+    id[0] ^= 1;
+    let mismatched = asset_query::decode(404, &wire, err, &target, &id);
+    id[0] ^= 1;
+    if missing != Some(Holding { present: false, amount: quantity::zero() }) || forbidden != None || mismatched != None { return 14; }
+    wire[err - 1] ^= 1;
+    let damaged_error = asset_query::decode(404, &wire, err, &target, &id);
+    let got_diagnostic_size = read(&hx, &mut wire);
+    let diagnostic_size = match got_diagnostic_size { Some(v) => v, None => { return 15; } };
+    let other_code = asset_query::decode(404, &wire, diagnostic_size, &target, &id);
+    if damaged_error != None || other_code != None { return 15; }
     0
 }

@@ -5,12 +5,13 @@ use iroha::{
     crypto::{Algorithm, Hash, HashOf, KeyPair, PrivateKey},
     data_model::{
         NetworkId,
-        asset::AssetBalancePolicy,
+        asset::{Asset, AssetBalancePolicy, AssetId},
         parameter::{CustomParameter, Parameters},
         prelude::{AccountId, AssetDefinition, AssetDefinitionId, Registrable},
         query::{
             QueryRequest, QueryResponse, SingularQueryBox, SingularQueryOutputBox,
-            asset::prelude::FindAssetDefinitionById, executor::prelude::FindParameters,
+            asset::prelude::{FindAssetById, FindAssetDefinitionById},
+            executor::prelude::FindParameters,
         },
     },
 };
@@ -55,6 +56,31 @@ fn main() {
             .try_sign(&pair)
             .unwrap()
     };
+    let holder = KeyPair::from_private_key(
+        PrivateKey::from_bytes(Algorithm::Ed25519, &[seed_byte ^ 0xff; 32]).unwrap(),
+    )
+    .unwrap();
+    let holding_id = AssetId::new(
+        definition.clone(),
+        AccountId::new(holder.public_key().clone()),
+    );
+    let holding = Asset::new(holding_id.clone(), u32::from(index));
+    let holding_query = sign(QueryRequest::Singular(SingularQueryBox::FindAssetById(
+        FindAssetById::new(holding_id.clone()),
+    )));
+    let holding_response = QueryResponse::Singular(SingularQueryOutputBox::Asset(holding));
+    let missing =
+        iroha_torii_shared::ErrorEnvelope::new("query_asset_not_found", "asset is missing")
+            .with_details(iroha_torii_shared::ErrorDetails {
+                query_asset_not_found: Some(holding_id.clone()),
+                ..Default::default()
+            });
+    let unrelated =
+        iroha_torii_shared::ErrorEnvelope::new("query_validation_failed", "asset is missing")
+            .with_details(iroha_torii_shared::ErrorDetails {
+                query_asset_not_found: Some(holding_id),
+                ..Default::default()
+            });
     let signed = sign(query);
     let parameters_query = sign(QueryRequest::Singular(SingularQueryBox::FindParameters(
         FindParameters,
@@ -79,6 +105,14 @@ fn main() {
     let bare = norito::codec::encode_adaptive(&asset);
     let response = QueryResponse::Singular(SingularQueryOutputBox::AssetDefinition(asset));
     for (name, bytes) in [
+        ("holding.signed", holding_query.encode_versioned()),
+        ("holding.key", holder.public_key().to_bytes().1.to_vec()),
+        (
+            "holding.response",
+            norito::to_bytes(&holding_response).unwrap(),
+        ),
+        ("holding.absent", norito::to_bytes(&missing).unwrap()),
+        ("holding.unrelated", norito::to_bytes(&unrelated).unwrap()),
         ("parameters.signed", parameters_query.encode_versioned()),
         ("parameters.bare", parameters_bare),
         (

@@ -1,0 +1,211 @@
+use payload::Layout;
+use payload::Span;
+
+// The global AssetId has AccountId, AssetDefinitionId and AssetBalanceScope::Global fields.
+fn selector(key: &[u8; 32], id: &[u8; 16]) -> Option<[u8; 118]> {
+    if !transfer_input::valid_definition(id) {
+        return None;
+    }
+    let mut bytes = [0u8; 118];
+    bytes[0] = 79;
+    let account = peer_id::write_ed25519(&mut bytes, 5, &key);
+    bytes[80] = 32;
+    let uuid = payload::write_array(&mut bytes, 81, Layout::Compact, &id);
+    bytes[113] = 4;
+    if account != Some(80usize) || uuid != Some(113usize) {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn equals(data: &[u8], s: Span, expected: &[u8]) -> bool {
+    if s.start > s.end || s.end > data.len() || s.end - s.start != expected.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < expected.len()
+        decreases expected.len() - i
+    {
+        if data[s.start + i] != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn encode(
+    network: &[u8; 32],
+    seed: &[u8; 32],
+    key: &[u8; 32],
+    id: &[u8; 16],
+    now_ms: u64,
+    ttl_ms: u64,
+    nonce: &[u8; 32],
+    out: &mut [u8],
+) -> Option<usize> {
+    let asset = match selector(&key, &id) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    // QueryRequest::Singular(FindAssetById { id }) uses two u32 enum discriminants.
+    let mut request = [0u8; 129];
+    request[4] = 124;
+    request[5] = 9;
+    request[9] = 119;
+    let arg = payload::write_field(&mut request, 10, Layout::Compact, &asset);
+    if arg != Some(request.len()) {
+        return None;
+    }
+    let signed = query_envelope::encode(
+        &network,
+        &seed,
+        &request,
+        now_ms,
+        ttl_ms,
+        &nonce,
+        &mut out,
+    );
+    signed
+}
+
+fn option_field(data: &[u8], s: Span) -> Option<Span> {
+    if s.start >= s.end || data[s.start] != 1 {
+        return None;
+    }
+    match payload::read_field(&data, s.start + 1, s.end, Layout::Compact) {
+        Some(v) => if v.end == s.end { Some(v) } else { None },
+        None => None,
+    }
+}
+
+fn absent(data: &[u8], used: usize, asset: &[u8; 118]) -> bool {
+    if used > 65536 {
+        return false;
+    }
+    let name = b"iroha_torii_shared::ErrorEnvelope";
+    let schema = sha256::schema_hash(&name);
+    let f = match frame::open_frame(&data, used, &schema, 8) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if f.layout != Layout::Compact {
+        return false;
+    }
+    let mut r = compact_record::reader(&data, Span { start: f.start, end: used });
+    let code = compact_record::field(&data, &mut r);
+    let message = compact_record::field(&data, &mut r);
+    let details = compact_record::field(&data, &mut r);
+    if !compact_record::done(&r) {
+        return false;
+    }
+    let label = match payload::read_string(&data, code.start, code.end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let diagnostic = match payload::read_string(
+        &data,
+        message.start,
+        message.end,
+        Layout::Compact,
+    ) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let missing = b"query_asset_not_found";
+    if label.end != code.end || diagnostic.end != message.end || !equals(&data, label, &missing) {
+        return false;
+    }
+    let fields = match option_field(&data, details) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let mut d = compact_record::reader(&data, fields);
+    let mut i: usize = 0;
+    // Torii's native query handler sets only the typed asset absence selector.
+    while i < 26
+        decreases 26 - i
+    {
+        let field = compact_record::field(&data, &mut d);
+        if !d.ok {
+            return false;
+        }
+        if i == 24 {
+            let id = match option_field(&data, field) {
+                Some(v) => v,
+                None => {
+                    return false;
+                }
+            };
+            if !equals(&data, id, &asset) {
+                return false;
+            }
+        } else if field.end - field.start != 1 || data[field.start] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    compact_record::done(&d)
+}
+
+pub fn decode(
+    status: u16,
+    bytes: &[u8],
+    used: usize,
+    key: &[u8; 32],
+    id: &[u8; 16],
+) -> Option<Holding> {
+    let asset = match selector(&key, &id) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if status == 404 {
+        if absent(&bytes, used, &asset) {
+            return Some(Holding { present: false, amount: quantity::zero() });
+        }
+        return None;
+    }
+    if status != 200 {
+        return None;
+    }
+    let original = match query_envelope::original(&bytes, used, 11) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut r = compact_record::reader(&bytes, original);
+    let selected = compact_record::field(&bytes, &mut r);
+    let value = compact_record::field(&bytes, &mut r);
+    if !compact_record::done(&r) || !equals(&bytes, selected, &asset) {
+        return None;
+    }
+    match transfer_input::amount(&bytes, value) {
+        Some(q) => Some(Holding { present: true, amount: q }),
+        None => None,
+    }
+}
+
+#[test]
+fn status_alone_never_establishes_absence() {
+    let key = [1u8; 32];
+    let mut id = [4u8; 16];
+    id[6] = 0x44;
+    id[8] = 0x82;
+    let text = b"query_asset_not_found";
+    let missing = decode(404, &text, text.len(), &key, &id);
+    let denied = decode(403, &text, text.len(), &key, &id);
+    assert missing == None && denied == None;
+}

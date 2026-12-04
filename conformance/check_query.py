@@ -17,7 +17,7 @@ def dependencies(deps):
     owners = json.loads((index / crate.stem[3:] / "lib-iroha.json").read_text())["deps"]
     result = ["--extern", f"iroha={crate}"]
     for _, name, _, digest in owners:
-        if name in ("norito", "iroha_version"):
+        if name in ("norito", "iroha_version", "iroha_torii_shared"):
             fingerprint = digest.to_bytes(8, "little").hex()
             found = next(p for p in index.glob(f"{name}-*/lib-{name}") if p.read_text().strip() == fingerprint)
             result.extend(["--extern", f"{name}={deps}/lib{found.parent.name}.rlib"])
@@ -47,7 +47,7 @@ def main():
         for index in (0, 1, 126, 127, 128, 253):
             subprocess.run([root / "reference", root, str(index)], check=True)
             subprocess.run([root / "target/debug/query_probe"], cwd=root, check=True)
-        print("Twelve signed query wires matched Rust. Six asset definitions and six Parameters originals matched across response field-length boundaries.")
+        print("Eighteen signed query wires matched Rust. Six sets of definitions, Parameters, holdings and typed absences matched, including selector, HTTP status, error code and checksum substitutions.")
 
 
 if __name__ == "__main__":

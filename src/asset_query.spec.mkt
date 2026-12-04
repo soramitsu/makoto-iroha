@@ -1,0 +1,30 @@
+use quantity::Quantity;
+
+/// The current Torii observation for a global holding. Both alternatives require a certified World claim.
+#[derive(Copy)]
+pub struct Holding {
+    pub present: bool,
+    pub amount: Quantity,
+}
+
+/// Sign an ordinary FindAssetById for one global Ed25519 account/definition pair.
+pub fn encode(
+    network: &[u8; 32],
+    seed: &[u8; 32],
+    key: &[u8; 32],
+    id: &[u8; 16],
+    now_ms: u64,
+    ttl_ms: u64,
+    nonce: &[u8; 32],
+    out: &mut [u8],
+) -> Option<usize>;
+
+/// Open a canonical singular Asset or the exact HTTP 404 query_asset_not_found ErrorEnvelope.
+/// A transport failure, different selector, or another HTTP failure yields None.
+pub fn decode(
+    status: u16,
+    bytes: &[u8],
+    used: usize,
+    key: &[u8; 32],
+    id: &[u8; 16],
+) -> Option<Holding>;
