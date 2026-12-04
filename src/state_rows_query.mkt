@@ -16,9 +16,6 @@ pub fn selection(
     key_len: usize,
     out: &mut [u8],
 ) -> Option<usize> {
-    let prefix = b"{\"rows\":[{\"table\":\"";
-    let middle = b"\",\"key_hex\":\"";
-    let suffix = b"\"}]}";
     if table_len == 0
         || table_len > 256
         || table_len > table.len()
@@ -26,39 +23,18 @@ pub fn selection(
         || key_len > key.len() {
         return None;
     }
-    let needed = prefix.len() + table_len + middle.len() + 2 * key_len + suffix.len();
-    if needed > out.len() {
-        return None;
-    }
-    let mut i: usize = 0;
-    while i < table_len
-        decreases table_len - i
-    {
-        let c = table[i];
-        if !(c == 46
-            || c == 95
-            || (c >= 48 && c <= 57)
-            || (c >= 65 && c <= 90)
-            || (c >= 97 && c <= 122)) {
-            return None;
-        }
-        i += 1;
-    }
-    let start = copy_part(&mut out, 0, &prefix, prefix.len());
-    let table_end = copy_part(&mut out, start, &table, table_len);
-    let at = copy_part(&mut out, table_end, &middle, middle.len());
-    let hex = b"0123456789abcdef";
-    i = 0;
-    while i < key_len
-        decreases key_len - i
-    {
-        let byte = key[i];
-        out[at + 2 * i] = hex[(byte >> 4) as usize];
-        out[at + 2 * i + 1] = hex[(byte & 15) as usize];
-        i += 1;
-    }
-    let end = copy_part(&mut out, at + 2 * key_len, &suffix, suffix.len());
-    Some(end)
+    let mut packed = [0u8; 4352];
+    let end_table = copy_part(&mut packed, 0, &table, table_len);
+    let end_key = copy_part(&mut packed, end_table, &key, key_len);
+    let mut request = keyed_lookup::Requests {
+        count: 1,
+        table_ends: [0usize; 32],
+        key_ends: [0usize; 32],
+    };
+    request.table_ends[0] = end_table;
+    request.key_ends[0] = end_key;
+    let encoded = selection_batch(&packed, end_key, &request, &mut out);
+    encoded
 }
 
 // The checked runtime's SHA-256 update consumes whole slices; hash complete blocks
@@ -116,6 +92,35 @@ pub fn fetch(
             return None;
         }
     };
+    let received = send(
+        &address,
+        address_len,
+        &network,
+        &seed,
+        height,
+        &entity,
+        size,
+        timestamp_ms,
+        &nonce,
+        &mut out,
+    );
+    received
+}
+
+fn send(
+    address: &[u8],
+    address_len: usize,
+    network: &[u8; 32],
+    seed: &[u8; 32],
+    height: u64,
+    entity: &[u8],
+    size: usize,
+    timestamp_ms: u64,
+    nonce: &[u8; 12],
+    out: &mut [u8],
+) -> Option<usize>
+    uses io
+{
     let base = b"/v1/ledger/state-proof/";
     let mut path = [0u8; 48];
     let path_len_result = torii_http::height_path(&base, height, &mut path);
@@ -185,6 +190,149 @@ pub fn fetch(
     reply
 }
 
+pub fn selection_batch(
+    packed: &[u8],
+    used: usize,
+    request: &keyed_lookup::Requests,
+    out: &mut [u8],
+) -> Option<usize> {
+    if !keyed_lookup::valid_requests(&packed, used, &request) {
+        return None;
+    }
+    let prefix = b"{\"rows\":[";
+    let open = b"{\"table\":\"";
+    let middle = b"\",\"key_hex\":\"";
+    let end_row = b"\"}";
+    let finish = b"]}";
+    let mut needed = prefix.len() + finish.len();
+    let mut i: usize = 0;
+    let mut start: usize = 0;
+    while i < request.count
+        decreases request.count - i
+    {
+        let mid = request.table_ends[i];
+        let end = request.key_ends[i];
+        needed += open.len() + middle.len() + end_row.len() + (mid - start) + 2 * (end - mid);
+        if i > 0 {
+            needed += 1;
+        }
+        start = end;
+        i += 1;
+    }
+    // Torii's MAX_REQUEST_BYTES applies to the complete signed JSON entity.
+    if needed > 65536 || needed > out.len() {
+        return None;
+    }
+    let mut at = copy_part(&mut out, 0, &prefix, prefix.len());
+    let hex = b"0123456789abcdef";
+    start = 0;
+    i = 0;
+    while i < request.count
+        decreases request.count - i
+    {
+        if i > 0 {
+            out[at] = 44;
+            at += 1;
+        }
+        at = copy_part(&mut out, at, &open, open.len());
+        let mid = request.table_ends[i];
+        let end = request.key_ends[i];
+        let mut j = start;
+        while j < mid
+            decreases mid - j
+        {
+            out[at] = packed[j];
+            at += 1;
+            j += 1;
+        }
+        at = copy_part(&mut out, at, &middle, middle.len());
+        while j < end
+            decreases end - j
+        {
+            let b = packed[j];
+            out[at] = hex[(b >> 4) as usize];
+            out[at + 1] = hex[(b & 15) as usize];
+            at += 2;
+            j += 1;
+        }
+        at = copy_part(&mut out, at, &end_row, end_row.len());
+        start = end;
+        i += 1;
+    }
+    let total = copy_part(&mut out, at, &finish, finish.len());
+    Some(total)
+}
+
+fn prepare_batch(
+    address: &[u8],
+    address_len: usize,
+    network: &[u8; 32],
+    seed: &[u8; 32],
+    height: u64,
+    packed: &[u8],
+    used: usize,
+    request: &keyed_lookup::Requests,
+    timestamp_ms: u64,
+    nonce: &[u8; 12],
+    out: &mut [u8],
+    entity: &mut [u8],
+) -> Option<usize>
+    uses io
+{
+    if height < 2 || timestamp_ms == 0 || out.len() > 33554432 {
+        return None;
+    }
+    let encoded = selection_batch(&packed, used, &request, &mut entity);
+    let size = match encoded {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let got = send(
+        &address,
+        address_len,
+        &network,
+        &seed,
+        height,
+        &entity,
+        size,
+        timestamp_ms,
+        &nonce,
+        &mut out,
+    );
+    got
+}
+pub fn fetch_batch(
+    address: &[u8],
+    address_len: usize,
+    network: &[u8; 32],
+    seed: &[u8; 32],
+    height: u64,
+    packed: &[u8],
+    used: usize,
+    request: &keyed_lookup::Requests,
+    timestamp_ms: u64,
+    nonce: &[u8; 12],
+    out: &mut [u8],
+) -> Option<usize> {
+    let got = prepare_batch(
+        &address,
+        address_len,
+        &network,
+        &seed,
+        height,
+        &packed,
+        used,
+        &request,
+        timestamp_ms,
+        &nonce,
+        &mut out,
+        &mut scratch_bytes(65536),
+    );
+    got
+}
+
 #[test]
 fn canonical_lookup_refuses_invalid_selector_without_changes() {
     let table = b"world.assets";
@@ -213,4 +361,33 @@ fn canonical_lookup_refuses_invalid_selector_without_changes() {
         && unknown == None
         && empty == None
         && unchanged == [65u8; 70];
+}
+
+#[test]
+fn batch_serializes_one_entity_with_exact_rows_and_lower_hex() {
+    let positions = [97u8, 255, 98];
+    let mut req = keyed_lookup::Requests {
+        count: 2,
+        table_ends: [0usize; 32],
+        key_ends: [0usize; 32],
+    };
+    req.table_ends[0] = 1;
+    req.key_ends[0] = 2;
+    req.table_ends[1] = 3;
+    req.key_ends[1] = 3;
+    let expected = b"{\"rows\":[{\"table\":\"a\",\"key_hex\":\"ff\"},{\"table\":\"b\",\"key_hex\":\"\"}]}";
+    let mut out = [0u8; 128];
+    let encoded = selection_batch(&positions, 3, &req, &mut out);
+    let len = expected.len();
+    assert encoded == Some(len);
+    let mut i: usize = 0;
+    while i < expected.len()
+        decreases expected.len() - i
+    {
+        assert out[i] == expected[i];
+        i += 1;
+    }
+    let mut short = [37u8; 24];
+    let refused = selection_batch(&positions, 3, &req, &mut short);
+    assert refused == None && short == [37u8; 24];
 }

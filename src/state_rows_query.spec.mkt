@@ -24,3 +24,26 @@ pub fn fetch(
     out: &mut [u8],
 ) -> Option<usize>
     uses io;
+
+/// Encode a canonical 1–32-row Torii selection, at most 64 KiB, without writing on failure.
+pub fn selection_batch(
+    packed: &[u8],
+    used: usize,
+    request: &keyed_lookup::Requests,
+    out: &mut [u8],
+) -> Option<usize>;
+/// Send one bounded signed State proof request containing the complete independently chosen selection.
+pub fn fetch_batch(
+    address: &[u8],
+    address_len: usize,
+    network: &[u8; 32],
+    seed: &[u8; 32],
+    height: u64,
+    packed: &[u8],
+    used: usize,
+    request: &keyed_lookup::Requests,
+    timestamp_ms: u64,
+    nonce: &[u8; 12],
+    out: &mut [u8],
+) -> Option<usize>
+    uses io;

@@ -26,6 +26,70 @@ fn read(name: &[u8], out: &mut [u8]) -> Option<usize>
     if closed != 0 || end != 0 || !ok { None } else { Some(used) }
 }
 
+fn batch_call(
+    address: &[u8],
+    address_used: usize,
+    network: &[u8; 32],
+    seed: &[u8; 32],
+    height: u64,
+    time: u64,
+    nonce: &[u8; 12],
+    out: &mut [u8],
+) -> Option<usize>
+    uses io
+{
+    let mut packed = [0u8; 34000];
+    let mut boundaries = [0u8; 129];
+    let packed_name = b"packed";
+    let bytes = read(&packed_name, &mut packed);
+    let ends_name = b"ends";
+    let ends = read(&ends_name, &mut boundaries);
+    let used = match bytes {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let n = match ends {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let count = boundaries[0] as usize;
+    if count > 32 || n != 1 + 4 * count {
+        return None;
+    }
+    let mut req = keyed_lookup::Requests {
+        count: count,
+        table_ends: [0usize; 32],
+        key_ends: [0usize; 32],
+    };
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let at = 1 + 4 * i;
+        req.table_ends[i] = boundaries[at] as usize + 256 * (boundaries[at + 1] as usize);
+        req.key_ends[i] = boundaries[at + 2] as usize + 256 * (boundaries[at + 3] as usize);
+        i += 1;
+    }
+    let received = state_rows_query::fetch_batch(
+        &address,
+        address_used,
+        &network,
+        &seed,
+        height,
+        &packed,
+        used,
+        &req,
+        time,
+        &nonce,
+        &mut out,
+    );
+    received
+}
+
 fn main() -> u8
     uses io
 {
@@ -77,21 +141,41 @@ fn main() -> u8
     }
     let network = [1u8; 32];
     let seed = [90u8; 32];
-    let mut response = [0u8; 10000];
-    let received = state_rows_query::fetch(
-        &origin,
-        origin_len as usize,
-        &network,
-        &seed,
-        height,
-        &table,
-        n,
-        &key,
-        k,
-        time,
-        &nonce,
-        &mut response,
-    );
+    let mut response = [0u8; 50000];
+    let mut mode = [0u8; 8];
+    let mode_len = os_arg(2, &mut mode);
+    let received = if mode_len == 5
+        && mode[0] == 98
+        && mode[1] == 97
+        && mode[2] == 116
+        && mode[3] == 99
+        && mode[4] == 104 {
+        batch_call(
+            &origin,
+            origin_len as usize,
+            &network,
+            &seed,
+            height,
+            time,
+            &nonce,
+            &mut response,
+        )
+    } else {
+        state_rows_query::fetch(
+            &origin,
+            origin_len as usize,
+            &network,
+            &seed,
+            height,
+            &table,
+            n,
+            &key,
+            k,
+            time,
+            &nonce,
+            &mut response,
+        )
+    };
     let size = match received {
         Some(v) => v,
         None => {
