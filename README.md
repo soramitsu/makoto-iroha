@@ -40,3 +40,11 @@ python3 "$MAKOTO_IROHA/conformance/check_state_rows.py" --deps target/debug/deps
 The comparison sends both clients to loopback fixtures and checks the actual response bytes and status handling against Rust's `iroha::http::PublicHttpClient`. It exercises fixed and fragmented chunked responses, empty responses, exact and excessive lengths, truncation, redirect refusal and error statuses. Separate Makoto checks exercise credential origin restriction, signed header transmission, segmented bodies, signed-body POSTs and refusal of an unexpected media type. The typed query comparison independently generates Ed25519 requests in Rust and compares the complete versioned wires, the asset definition and Parameters originals, quantities and typed asset absence responses. The comparison covers mismatched account and definition IDs, HTTP status, error code, truncation and response corruption.
 
 [Apache License 2.0](LICENSE)
+
+## Authenticated block stream
+
+`torii_http::stream_block` accepts an origin, canonical request authentication headers for `GET /v1/blocks/stream`, a nonzero starting height, and a caller-owned response buffer. The client negotiates `iroha-norito-v1`, sends a masked canonical Norito subscription, reads one complete original `BlockMessage`, and closes. A caller can validate and persist that block before requesting the next height. A verified TLS origin or a literal loopback origin is required.
+
+`StreamReply.state` distinguishes a complete `Block`, an HTTP refusal, a peer close, a transport failure, a protocol failure and insufficient capacity. `code` carries the HTTP status or WebSocket close code where available. Stock Torii can close with 1008 when authorization changes or 1013 when serving capacity is unavailable. Only `Block` has usable output bytes. The producer owns authorization and backpressure decisions.
+
+The independent socket fixture in `conformance/check_block_stream.py` compares subscriptions to the stock Rust encoder and exercises fragments, masking, upgrade refusals and control frames against the checked-native client.

@@ -89,3 +89,37 @@ pub fn post_json(
     out: &mut [u8],
 ) -> Option<usize>
     uses io;
+
+use payload::Layout;
+use websocket::State;
+
+pub enum StreamState {
+    Block,
+    Http,
+    Closed,
+    Transport,
+    Protocol,
+    Capacity,
+}
+#[derive(Copy)]
+pub struct StreamReply {
+    pub state: StreamState,
+    pub code: u16,
+    pub used: usize,
+}
+
+/// Encode the canonical Norito BlockSubscriptionRequest for an exact nonzero height.
+pub fn block_subscription(height: u64, out: &mut [u8]) -> Option<usize>;
+
+/// Read one original Norito BlockMessage from the account-signed stock block subscription.
+/// The caller signs GET /v1/blocks/stream and supplies its X-Iroha request headers.
+/// The method requires verified TLS or literal loopback and closes every completed connection.
+pub fn stream_block(
+    address: &[u8],
+    address_len: usize,
+    extra: &[u8],
+    extra_len: usize,
+    height: u64,
+    out: &mut [u8],
+) -> StreamReply
+    uses io;

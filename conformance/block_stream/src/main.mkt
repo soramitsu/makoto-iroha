@@ -1,0 +1,88 @@
+use torii_http::StreamState;
+fn run(wire: &mut [u8]) -> u8
+    uses io
+{
+    let mut address = [0u8; 512];
+    let mut h = [0u8; 20];
+    let a = os_arg(1, &mut address);
+    let n = os_arg(2, &mut h);
+    if a <= 0 || n <= 0 {
+        return 2;
+    }
+    let mut height: u64 = 0;
+    let mut i: usize = 0;
+    while i < n as usize
+        decreases n as usize - i
+    {
+        let c = h[i];
+        if c < 48 || c > 57 || height > (u64::MAX - (c - 48) as u64) / 10 {
+            return 2;
+        }
+        height = height * 10 + (c - 48) as u64;
+        i += 1;
+    }
+    let mut headers = [0u8; 2048];
+    let mut used: usize = 0;
+    let mut ended = false;
+    while used < headers.len() && !ended
+        decreases headers.len() - used
+    {
+        match read_byte() {
+            Some(v) => {
+                headers[used] = v;
+                used += 1;
+            },
+            None => {
+                ended = true;
+            }
+        }
+    }
+    if !ended {
+        return 2;
+    }
+    let got = torii_http::stream_block(&address, a as usize, &headers, used, height, &mut wire);
+    let value = match got.state {
+        StreamState::Block => 0u64,
+        StreamState::Http => 1,
+        StreamState::Closed => 2,
+        StreamState::Transport => 3,
+        StreamState::Protocol => 4,
+        StreamState::Capacity => 5,
+    };
+    print_uint(value);
+    println();
+    print_uint(got.code as u64);
+    println();
+    print_uint(got.used as u64);
+    println();
+    if got.state != StreamState::Block {
+        return 0;
+    }
+    let mut path = [0u8; 1024];
+    let p = os_arg(3, &mut path);
+    if p <= 0 {
+        return 0;
+    }
+    let file = os_open(&path, p as usize, 1);
+    if file < 0 {
+        return 2;
+    }
+    let mut at: usize = 0;
+    while at < got.used
+        decreases got.used - at
+    {
+        let count = os_write(file, &wire, at, got.used - at);
+        if count <= 0 || count as usize > got.used - at {
+            let closed = os_close(file);
+            return 2;
+        }
+        at += count as usize;
+    }
+    let closed = os_close(file);
+    if closed == 0 { 0 } else { 2 }
+}
+fn main() -> u8
+    uses io
+{
+    run(&mut scratch_bytes(33554688))
+}

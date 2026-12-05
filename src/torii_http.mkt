@@ -764,3 +764,203 @@ pub fn post_response(
     );
     fetched
 }
+
+pub fn block_subscription(height: u64, out: &mut [u8]) -> Option<usize> {
+    if height == 0 {
+        return None;
+    }
+    // Stable frame identity of iroha_data_model::block::stream::model::BlockSubscriptionRequest.
+    let schema = [
+        0xefu8,
+        0xb0,
+        0x39,
+        0xbe,
+        0xc1,
+        0x91,
+        0xd6,
+        0x3d,
+        0x3b,
+        0xac,
+        0x6e,
+        0x7a,
+        0x08,
+        0x37,
+        0x35,
+        0x0b,
+    ];
+    let mut bytes = [0u8; 9];
+    bytes[0] = 8;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        bytes[i + 1] = (height >> ((8 * i) as u32)) as% u8;
+        i += 1;
+    }
+    let n = frame::write_frame(&mut out, &schema, Layout::Compact, 8, &bytes, 9);
+    n
+}
+
+fn stream_status(s: StreamState, code: u16, used: usize) -> StreamReply {
+    StreamReply { state: s, code: code, used: used }
+}
+
+fn ws_reply(value: websocket::Reply) -> StreamReply {
+    let state = match value.state {
+        State::Binary => StreamState::Block,
+        State::Http => StreamState::Http,
+        State::Closed => StreamState::Closed,
+        State::Transport => StreamState::Transport,
+        State::Capacity => StreamState::Capacity,
+        _ => StreamState::Protocol,
+    };
+    stream_status(state, value.code, value.used)
+}
+
+fn read_stream(
+    fd: i64,
+    address: &[u8],
+    server: &Origin,
+    extra: &[u8],
+    extra_len: usize,
+    request_body: &[u8; 49],
+    out: &mut [u8],
+) -> StreamReply
+    uses io
+{
+    let network = stream_status(StreamState::Transport, 0, 0);
+    let route = b"GET /v1/blocks/stream HTTP/1.1\r\nHost: ";
+    let crlf = b"\r\n";
+    let protocol = b"iroha-norito-v1";
+    let now = os_steady_ms();
+    if now < 0 || now > i64::MAX - 120000 {
+        return network;
+    }
+    let deadline = now + 120000;
+    if !write_all(fd, &route, 0, route.len())
+        || !write_all(fd, &address, server.authority_start, server.authority_end)
+        || !write_all(fd, &crlf, 0, 2)
+        || !write_all(fd, &extra, 0, extra_len) {
+        return network;
+    }
+    let opened = websocket::upgrade(fd, &protocol, deadline);
+    if opened.state != State::Upgraded {
+        return ws_reply(opened);
+    }
+    let sent = websocket::send_binary(fd, &request_body, 49, deadline);
+    if !sent {
+        return network;
+    }
+    let got = websocket::receive(fd, &mut out, deadline);
+    if got.state == State::Binary {
+        // A peer that has already closed can still have delivered a complete message.
+        let completed = websocket::close(fd, deadline);
+    }
+    ws_reply(got)
+}
+
+pub fn stream_block(
+    address: &[u8],
+    address_len: usize,
+    extra: &[u8],
+    extra_len: usize,
+    height: u64,
+    out: &mut [u8],
+) -> StreamReply {
+    let invalid = stream_status(StreamState::Protocol, 0, 0);
+    let network = stream_status(StreamState::Transport, 0, 0);
+    if height == 0 || extra_len == 0 || !valid_headers(&extra, extra_len) {
+        return invalid;
+    }
+    let server = match origin(&address, address_len) {
+        Some(v) => v,
+        None => {
+            return invalid;
+        }
+    };
+    if !credential_origin(&server) {
+        return invalid;
+    }
+    let mut init = [0u8; 49];
+    let n = block_subscription(height, &mut init);
+    if n != Some(49usize) {
+        return invalid;
+    }
+    let fd = os_connect(&server.host, server.length, server.port, 10000);
+    if fd < 0 {
+        return network;
+    }
+    if server.tls {
+        let protocol = b"http/1.1";
+        let tls = os_tls_verified(fd, &server.host, server.length, &protocol, protocol.len());
+        if tls != 0 {
+            return network;
+        }
+    }
+    let read = read_stream(fd, &address, &server, &extra, extra_len, &init, &mut out);
+    let closed = os_close(fd);
+    if closed != 0 && read.state == StreamState::Block {
+        return network;
+    }
+    read
+}
+
+#[test]
+fn subscription_uses_the_stock_frame_and_rejects_zero_height() {
+    let original = [
+        0x4eu8,
+        0x52,
+        0x54,
+        0x30,
+        0,
+        0,
+        0xef,
+        0xb0,
+        0x39,
+        0xbe,
+        0xc1,
+        0x91,
+        0xd6,
+        0x3d,
+        0x3b,
+        0xac,
+        0x6e,
+        0x7a,
+        0x08,
+        0x37,
+        0x35,
+        0x0b,
+        0,
+        9,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0xca,
+        0x50,
+        0xda,
+        0x84,
+        0x5d,
+        0xd6,
+        0xaa,
+        0x6e,
+        2,
+        8,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let mut out = [0u8; 49];
+    let n = block_subscription(1, &mut out);
+    assert n == Some(49) && out == original;
+    let empty = block_subscription(0, &mut out);
+    assert empty == None && out == original;
+}

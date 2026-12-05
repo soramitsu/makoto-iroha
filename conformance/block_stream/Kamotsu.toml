@@ -1,0 +1,13 @@
+[package]
+name = "block_stream_probe"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[capabilities]
+io = true
+
+[dependencies]
+iroha = { path = "../.." }
