@@ -123,3 +123,37 @@ pub fn stream_block(
     out: &mut [u8],
 ) -> StreamReply
     uses io;
+
+/// One connection to an account-authorized stock Torii block subscription.
+pub struct BlockStream {
+    fd: i64,
+    next: u64,
+}
+
+/// Create an unopened subscription. The caller closes it when its run ends.
+pub fn idle_stream() -> BlockStream;
+
+/// Whether the live subscription expects this exact next height.
+pub fn subscribed(stream: &BlockStream, height: u64) -> bool;
+
+/// Open and subscribe at a nonzero height using headers signed for GET /v1/blocks/stream.
+/// Returns None when ready. On refusal the reply contains the original transport or server outcome.
+pub fn open_blocks(
+    stream: &mut BlockStream,
+    address: &[u8],
+    address_len: usize,
+    extra: &[u8],
+    extra_len: usize,
+    height: u64,
+) -> Option<StreamReply>
+    uses io;
+
+/// Read one complete binary BlockMessage for the next requested height. The application
+/// authenticates its contents and certificate before advancing its durable checkpoint.
+/// A failed read closes the connection; resume from the application's first missing height.
+pub fn next_block(stream: &mut BlockStream, height: u64, out: &mut [u8]) -> StreamReply
+    uses io;
+
+/// Release the connection, sending a masked normal-close when possible. Idempotent.
+pub fn close_blocks(stream: &mut BlockStream) -> bool
+    uses io;

@@ -817,15 +817,46 @@ fn ws_reply(value: websocket::Reply) -> StreamReply {
     stream_status(state, value.code, value.used)
 }
 
-fn read_stream(
+pub fn idle_stream() -> BlockStream {
+    BlockStream { fd: -1, next: 0 }
+}
+
+pub fn subscribed(stream: &BlockStream, height: u64) -> bool {
+    height != 0 && stream.fd >= 0 && stream.next == height
+}
+
+fn discard(stream: &mut BlockStream) -> bool
+    uses io
+{
+    let fd = stream.fd;
+    stream.fd = -1;
+    stream.next = 0;
+    if fd < 0 {
+        return true;
+    }
+    let closed = os_close(fd);
+    closed == 0
+}
+
+pub fn close_blocks(stream: &mut BlockStream) -> bool {
+    if stream.fd >= 0 {
+        let now = os_steady_ms();
+        if now >= 0 && now <= i64::MAX - 10000 {
+            // A peer can finish its half of the stream immediately after sending a block.
+            let sent = websocket::close(stream.fd, now + 10000);
+        }
+    }
+    discard(&mut stream)
+}
+
+fn start_subscription(
     fd: i64,
     address: &[u8],
     server: &Origin,
     extra: &[u8],
     extra_len: usize,
     request_body: &[u8; 49],
-    out: &mut [u8],
-) -> StreamReply
+) -> Option<StreamReply>
     uses io
 {
     let network = stream_status(StreamState::Transport, 0, 0);
@@ -834,27 +865,92 @@ fn read_stream(
     let protocol = b"iroha-norito-v1";
     let now = os_steady_ms();
     if now < 0 || now > i64::MAX - 120000 {
-        return network;
+        return Some(network);
     }
     let deadline = now + 120000;
     if !write_all(fd, &route, 0, route.len())
         || !write_all(fd, &address, server.authority_start, server.authority_end)
         || !write_all(fd, &crlf, 0, 2)
         || !write_all(fd, &extra, 0, extra_len) {
-        return network;
+        return Some(network);
     }
     let opened = websocket::upgrade(fd, &protocol, deadline);
     if opened.state != State::Upgraded {
-        return ws_reply(opened);
+        return Some(ws_reply(opened));
     }
     let sent = websocket::send_binary(fd, &request_body, 49, deadline);
     if !sent {
-        return network;
+        return Some(network);
     }
-    let got = websocket::receive(fd, &mut out, deadline);
-    if got.state == State::Binary {
-        // A peer that has already closed can still have delivered a complete message.
-        let completed = websocket::close(fd, deadline);
+    None
+}
+
+pub fn open_blocks(
+    stream: &mut BlockStream,
+    address: &[u8],
+    address_len: usize,
+    extra: &[u8],
+    extra_len: usize,
+    height: u64,
+) -> Option<StreamReply> {
+    let invalid = stream_status(StreamState::Protocol, 0, 0);
+    let network = stream_status(StreamState::Transport, 0, 0);
+    if stream.fd >= 0 || height == 0 || extra_len == 0 || !valid_headers(&extra, extra_len) {
+        return Some(invalid);
+    }
+    let server = match origin(&address, address_len) {
+        Some(v) => v,
+        None => {
+            return Some(invalid);
+        }
+    };
+    if !credential_origin(&server) {
+        return Some(invalid);
+    }
+    let mut init = [0u8; 49];
+    let n = block_subscription(height, &mut init);
+    if n != Some(49usize) {
+        return Some(invalid);
+    }
+    let fd = os_connect(&server.host, server.length, server.port, 10000);
+    if fd < 0 {
+        return Some(network);
+    }
+    if server.tls {
+        let protocol = b"http/1.1";
+        let tls = os_tls_verified(fd, &server.host, server.length, &protocol, protocol.len());
+        if tls != 0 {
+            return Some(network);
+        }
+    }
+    let refusal = start_subscription(fd, &address, &server, &extra, extra_len, &init);
+    if refusal != None {
+        let closed = os_close(fd);
+        return refusal;
+    }
+    stream.fd = fd;
+    stream.next = height;
+    None
+}
+
+pub fn next_block(stream: &mut BlockStream, height: u64, out: &mut [u8]) -> StreamReply {
+    if !subscribed(&stream, height) {
+        let closed = close_blocks(&mut stream);
+        return stream_status(StreamState::Protocol, 0, 0);
+    }
+    let now = os_steady_ms();
+    if now < 0 || now > i64::MAX - 120000 {
+        let closed = discard(&mut stream);
+        return stream_status(StreamState::Transport, 0, 0);
+    }
+    let got = websocket::receive(stream.fd, &mut out, now + 120000);
+    if got.state != State::Binary {
+        // receive already acknowledged peer close and protocol-error frames.
+        let closed = discard(&mut stream);
+    } else if height == u64::MAX {
+        let closed = close_blocks(&mut stream);
+    } else {
+        stream.next = height + 1;
     }
     ws_reply(got)
 }
@@ -867,42 +963,30 @@ pub fn stream_block(
     height: u64,
     out: &mut [u8],
 ) -> StreamReply {
-    let invalid = stream_status(StreamState::Protocol, 0, 0);
-    let network = stream_status(StreamState::Transport, 0, 0);
-    if height == 0 || extra_len == 0 || !valid_headers(&extra, extra_len) {
-        return invalid;
+    let mut stream = idle_stream();
+    let refusal = open_blocks(&mut stream, &address, address_len, &extra, extra_len, height);
+    match refusal {
+        Some(reply) => {
+            return reply;
+        },
+        None => {}
     }
-    let server = match origin(&address, address_len) {
-        Some(v) => v,
-        None => {
-            return invalid;
-        }
-    };
-    if !credential_origin(&server) {
-        return invalid;
-    }
-    let mut init = [0u8; 49];
-    let n = block_subscription(height, &mut init);
-    if n != Some(49usize) {
-        return invalid;
-    }
-    let fd = os_connect(&server.host, server.length, server.port, 10000);
-    if fd < 0 {
-        return network;
-    }
-    if server.tls {
-        let protocol = b"http/1.1";
-        let tls = os_tls_verified(fd, &server.host, server.length, &protocol, protocol.len());
-        if tls != 0 {
-            return network;
-        }
-    }
-    let read = read_stream(fd, &address, &server, &extra, extra_len, &init, &mut out);
-    let closed = os_close(fd);
-    if closed != 0 && read.state == StreamState::Block {
-        return network;
+    let read = next_block(&mut stream, height, &mut out);
+    let closed = close_blocks(&mut stream);
+    if !closed && read.state == StreamState::Block {
+        return stream_status(StreamState::Transport, 0, 0);
     }
     read
+}
+
+#[test]
+fn a_subscription_names_one_nonzero_expected_height() {
+    let idle = idle_stream();
+    let missing = !subscribed(&idle, 0) && !subscribed(&idle, 1);
+    assert missing;
+    let active = BlockStream { fd: 4, next: 22 };
+    let exact = subscribed(&active, 22) && !subscribed(&active, 21) && !subscribed(&active, 23);
+    assert exact;
 }
 
 #[test]

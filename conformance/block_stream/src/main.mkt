@@ -1,4 +1,123 @@
 use torii_http::StreamState;
+// Exercise one authenticated session from its first durable height through a retry.
+fn matches(wire: &[u8], got: torii_http::StreamReply, expected: &[u8]) -> bool {
+    if got.state != StreamState::Block || got.used != expected.len() || got.used > wire.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < got.used
+        decreases got.used - i
+    {
+        if wire[i] != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn session_case(mode: u8, address: &[u8], used: usize, first: u64, wire: &mut [u8]) -> u8
+    uses io
+{
+    let headers = b"X-Iroha-Nonce: fixture\r\n";
+    let fresh = b"X-Iroha-Nonce: retry\r\n";
+    if mode < 48 || mode > 52 || first == u64::MAX {
+        return 2;
+    }
+    let mut stream = torii_http::idle_stream();
+    let open = torii_http::open_blocks(&mut stream, &address, used, &headers, headers.len(), first);
+    if open != None || !torii_http::subscribed(&stream, first) {
+        return 3;
+    }
+    let repeated = torii_http::open_blocks(
+        &mut stream,
+        &address,
+        used,
+        &headers,
+        headers.len(),
+        first,
+    );
+    match repeated {
+        Some(e) => {
+            if e.state != StreamState::Protocol {
+                return 3;
+            }
+        },
+        None => {
+            return 3;
+        }
+    }
+    let msg = torii_http::next_block(&mut stream, first, &mut wire);
+    let begin = b"first";
+    if !matches(&wire, msg, &begin) || !torii_http::subscribed(&stream, first + 1) {
+        return 4;
+    }
+    if mode == 52 {
+        let stale = torii_http::next_block(&mut stream, first, &mut wire);
+        if stale.state != StreamState::Protocol
+            || stale.used != 0
+            || torii_http::subscribed(&stream, first + 1) {
+            return 5;
+        }
+    } else {
+        let mut second = torii_http::next_block(&mut stream, first + 1, &mut wire);
+        if mode != 48 {
+            let failed = if mode == 49 {
+                second.state == StreamState::Transport
+            } else {
+                second.state == StreamState::Closed
+                    && second.code == (if mode == 50 { 1013u16 } else { 1008u16 })
+            };
+            if !failed || second.used != 0 || torii_http::subscribed(&stream, first + 1) {
+                return 6;
+            }
+            if mode == 51 {
+                let refused = torii_http::open_blocks(
+                    &mut stream,
+                    &address,
+                    used,
+                    &fresh,
+                    fresh.len(),
+                    first + 1,
+                );
+                match refused {
+                    Some(e) => {
+                        if e.state != StreamState::Http || e.code != 403 || e.used != 0 {
+                            return 7;
+                        }
+                    },
+                    None => {
+                        return 7;
+                    }
+                }
+                if torii_http::subscribed(&stream, first + 1) {
+                    return 7;
+                }
+                return 0;
+            }
+            let resumed = torii_http::open_blocks(
+                &mut stream,
+                &address,
+                used,
+                &fresh,
+                fresh.len(),
+                first + 1,
+            );
+            if resumed != None {
+                return 8;
+            }
+            second = torii_http::next_block(&mut stream, first + 1, &mut wire);
+        }
+        let end = b"fragmented";
+        if !matches(&wire, second, &end) {
+            return 9;
+        }
+    }
+    let stopped = torii_http::close_blocks(&mut stream);
+    let again = torii_http::close_blocks(&mut stream);
+    if stopped && again && !torii_http::subscribed(&stream, first + 1) { 0 } else { 10 }
+}
+
 fn run(wire: &mut [u8]) -> u8
     uses io
 {
@@ -20,6 +139,12 @@ fn run(wire: &mut [u8]) -> u8
         }
         height = height * 10 + (c - 48) as u64;
         i += 1;
+    }
+    let mut mode = [0u8; 1];
+    let option = os_arg(4, &mut mode);
+    if option == 1 {
+        let status = session_case(mode[0], &address, a as usize, height, &mut wire);
+        return status;
     }
     let mut headers = [0u8; 2048];
     let mut used: usize = 0;

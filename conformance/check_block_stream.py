@@ -48,34 +48,40 @@ def frame(op, payload, final=True):
     return header + b"\x7f" + struct.pack("!Q", n) + payload
 
 
+def upgrade(sock, reader, case, nonce=b"fixture"):
+    assert reader.readline() == b"GET /v1/blocks/stream HTTP/1.1\r\n"
+    headers = {}
+    for line in iter(reader.readline, b"\r\n"):
+        name, value = line.rstrip(b"\r\n").split(b":", 1)
+        assert name.lower() not in headers
+        headers[name.lower()] = value.strip()
+    assert headers[b"x-iroha-nonce"] == nonce
+    assert headers[b"upgrade"] == b"websocket" and headers[b"connection"] == b"Upgrade"
+    assert headers[b"sec-websocket-version"] == b"13"
+    assert headers[b"sec-websocket-protocol"] == b"iroha-norito-v1"
+    key = headers[b"sec-websocket-key"]
+    assert len(base64.b64decode(key, validate=True)) == 16
+    if case.startswith("http"):
+        sock.sendall(b"HTTP/1.1 " + case[4:].encode() + b" Refused\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\nrefused")
+        return False
+    accept = base64.b64encode(hashlib.sha1(key + GUID).digest())
+    protocol = b"other" if case == "wrong-protocol" else b"iroha-norito-v1"
+    if case == "wrong-accept":
+        accept = b"not-the-server-challenge"
+    response = b"HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Accept: " + accept + b"\r\nSec-WebSocket-Protocol: " + protocol + b"\r\n"
+    if case == "extension":
+        response += b"Sec-WebSocket-Extensions: permessage-deflate\r\n"
+    sock.sendall(response + b"\r\n")
+    if case in {"wrong-accept", "wrong-protocol", "extension"}:
+        return False
+    return True
+
+
 def serve(listener, case, original, parts):
     sock, _ = listener.accept()
     sock.settimeout(15)
     with sock, sock.makefile("rb") as reader:
-        assert reader.readline() == b"GET /v1/blocks/stream HTTP/1.1\r\n"
-        headers = {}
-        for line in iter(reader.readline, b"\r\n"):
-            name, value = line.rstrip(b"\r\n").split(b":", 1)
-            assert name.lower() not in headers
-            headers[name.lower()] = value.strip()
-        assert headers[b"x-iroha-nonce"] == b"fixture"
-        assert headers[b"upgrade"] == b"websocket" and headers[b"connection"] == b"Upgrade"
-        assert headers[b"sec-websocket-version"] == b"13"
-        assert headers[b"sec-websocket-protocol"] == b"iroha-norito-v1"
-        key = headers[b"sec-websocket-key"]
-        assert len(base64.b64decode(key, validate=True)) == 16
-        if case.startswith("http"):
-            sock.sendall(b"HTTP/1.1 " + case[4:].encode() + b" Refused\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\nrefused")
-            return
-        accept = base64.b64encode(hashlib.sha1(key + GUID).digest())
-        protocol = b"other" if case == "wrong-protocol" else b"iroha-norito-v1"
-        if case == "wrong-accept":
-            accept = b"not-the-server-challenge"
-        response = b"HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Accept: " + accept + b"\r\nSec-WebSocket-Protocol: " + protocol + b"\r\n"
-        if case == "extension":
-            response += b"Sec-WebSocket-Extensions: permessage-deflate\r\n"
-        sock.sendall(response + b"\r\n")
-        if case in {"wrong-accept", "wrong-protocol", "extension"}:
+        if not upgrade(sock, reader, case):
             return
         assert read_client(reader) == (2, original)
         if case == "message":
@@ -103,6 +109,43 @@ def serve(listener, case, original, parts):
         sock.sendall(invalid[case])
         expected = 1009 if case == "capacity" else 1007 if case == "close-utf8" else 1002
         assert read_client(reader) == (8, struct.pack("!H", expected))
+
+
+def session_server(listener, mode, subscriptions):
+    # The peer may send the next block immediately. Send its fragments with an
+    # intervening ping on the same connection and require the client's masked pong.
+    def second(sock, reader):
+        sock.sendall(frame(2, b"frag", False) + frame(9, b"control"))
+        assert read_client(reader) == (10, b"control")
+        sock.sendall(frame(0, b"mented"))
+        assert read_client(reader) == (8, struct.pack("!H", 1000))
+
+    with listener.accept()[0] as first, first.makefile("rb") as reader:
+        first.settimeout(10)
+        assert upgrade(first, reader, "normal")
+        assert read_client(reader) == (2, subscriptions[0])
+        first.sendall(frame(2, b"first"))
+        if mode == "0":
+            second(first, reader)
+            return
+        if mode == "4":
+            assert read_client(reader) == (8, struct.pack("!H", 1000))
+            return
+        if mode == "1":
+            first.sendall(frame(2, b"incomplete", False))
+        else:
+            code = 1013 if mode == "2" else 1008
+            payload = struct.pack("!H", code)
+            first.sendall(frame(8, payload))
+            assert read_client(reader) == (8, payload)
+    with listener.accept()[0] as retry, retry.makefile("rb") as reader:
+        retry.settimeout(10)
+        if mode == "3":
+            assert not upgrade(retry, reader, "http403", b"retry")
+            return
+        assert upgrade(retry, reader, "normal", b"retry")
+        assert read_client(reader) == (2, subscriptions[1])
+        second(retry, reader)
 
 
 def main():
@@ -145,7 +188,18 @@ def main():
                 else:
                     assert not out.exists()
                 print(case, "ok")
-    print(f"{len(cases)} checked-native loopback cases matched")
+        originals = [subprocess.check_output([reference, str(h)]) for h in (255, 256)]
+        for number, case in enumerate(("continuous", "interrupted-message", "capacity-retry", "permission-revoked", "wrong-height")):
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                sock.listen()
+                sock.settimeout(15)
+                url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+                ready = pool.submit(session_server, sock, str(number), originals)
+                subprocess.run([probe, url, "255", "-", str(number)], check=True, timeout=30)
+                ready.result(timeout=15)
+                print(case, "ok")
+    print(f"{len(cases)} single-block and 5 persistent-session loopback cases matched")
 
 
 if __name__ == "__main__":
